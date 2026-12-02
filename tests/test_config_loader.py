@@ -112,6 +112,13 @@ class ConfigLoaderTests(unittest.TestCase):
         self.assertEqual(config.save_review_html, 1)
         self.assertEqual(config_to_args(config)["save_review_html"], 1)
 
+    def test_clean_output_defaults_on_and_can_be_turned_off(self):
+        self.assertNotIn("clean_output", CONFIG_VALUES)
+        self.assertEqual(config_to_args(validate_config(CONFIG_VALUES, check_analysis_directory=False))["clean_output"], 1)
+        config = validate_config({**CONFIG_VALUES, "clean_output": "0"}, check_analysis_directory=False)
+        self.assertEqual(config.clean_output, 0)
+        self.assertEqual(config.as_values()["clean_output"], "0")
+
     def test_review_flag_is_validated_and_written(self):
         config = validate_config({**CONFIG_VALUES, "save_review_html": "0"}, check_analysis_directory=False)
         self.assertEqual(config.save_review_html, 0)

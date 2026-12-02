@@ -1,7 +1,7 @@
 #app {
   height: 100%;
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto auto;
+  grid-template-rows: auto auto minmax(0, 1fr) auto auto;
 }
 .bar {
   display: flex;
@@ -132,6 +132,15 @@ tr.other td { color: var(--faint); }
 .flag.jump { cursor: pointer; }
 .flag .head { display: flex; align-items: center; gap: 6px; }
 .flag .detail { color: var(--muted); margin-left: 13px; }
+.flag.issue .code { font-size: 11px; color: var(--muted); }
+.chip.code { width: auto; padding: 0 6px; gap: 4px; white-space: nowrap; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.issue-details { margin: 2px 0 0 13px; padding-left: 14px; color: var(--muted); }
+.issue-details li { margin: 1px 0; }
+.issue-group { border-top: 1px solid var(--line); padding: 4px 0; }
+.issue-group:first-child { border-top: 0; }
+.issue-group > summary { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.issue-group > .flag { margin-left: 13px; }
+.message .issues { margin: 12px 0; }
 .log { white-space: pre-wrap; color: var(--muted); max-height: 220px; overflow: auto; font-size: 11px; }
 .legend { height: 8px; border-radius: 2px; margin: 8px 0 2px; }
 button.cmap { width: 40px; height: 14px; padding: 0; border-radius: 2px; border: 1px solid var(--line); opacity: 0.55; }
@@ -188,6 +197,76 @@ button.cmap[aria-pressed="true"] { opacity: 1; border-color: var(--text); outlin
 .help .card h2 { grid-column: 1 / -1; margin: 0 0 6px; font-size: 12px; font-weight: 600; }
 .message { margin: auto; max-width: 720px; padding: 24px; }
 .message h1 { font-size: 14px; font-weight: 600; margin: 0 0 8px; }
+
+.edit-bar {
+  display: none;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel) 92%, var(--accent) 8%);
+  font-size: 11px;
+}
+.edit-bar.open { display: flex; }
+.edit-bar .edit-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 8px;
+  border-right: 1px solid var(--line);
+}
+.edit-bar .edit-group:last-of-type { border-right: none; }
+.edit-bar button.edit-btn {
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--text);
+  cursor: pointer;
+  font-size: 11px;
+}
+.edit-bar button.edit-btn:hover { border-color: var(--accent); }
+.edit-bar button.edit-btn[aria-pressed="true"],
+.edit-bar button.edit-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #000;
+  font-weight: 600;
+}
+.edit-bar button.edit-btn.primary {
+  background: #168a88;
+  border-color: #168a88;
+  color: #fff;
+  font-weight: 600;
+}
+.edit-bar button.edit-btn.primary:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.edit-bar .edit-status {
+  color: var(--muted);
+  margin-left: auto;
+  white-space: nowrap;
+}
+.edit-bar .edit-status.warn { color: var(--fail); }
+.bar button.edit-toggle {
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  font-size: 11px;
+}
+.bar button.edit-toggle[aria-pressed="true"] {
+  background: #168a88;
+  border-color: #168a88;
+  color: #fff;
+  font-weight: 600;
+}
 
 @media (max-width: 1000px) {
   .side { display: none; }

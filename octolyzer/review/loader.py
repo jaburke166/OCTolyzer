@@ -253,8 +253,11 @@ def load_review_data(vol_path, result_dir, preprocess=True) -> dict:
     log_path = result_dir / f"{fname}_log.txt"
     log = log_path.read_text(encoding="utf-8", errors="replace").splitlines() if log_path.is_file() else []
 
+    from .builder import read_issues
+
     return {
         "filename": fname,
+        "issues": read_issues(result_dir, fname),
         "source": str(metadata.get("Filename") or vol_path.name),
         "scan_type": scan_type,
         "location": location,
@@ -284,5 +287,136 @@ def load_review_data(vol_path, result_dir, preprocess=True) -> dict:
         "metadata": metadata,
         "measurements": results["measurements"],
         "log": log,
+        "unavailable": unavailable,
+    }
+
+
+def load_partial_review_data(vol_path, result_dir, log=None) -> dict | None:
+    """Load a reviewable scan after analysis failed, without requiring a workbook."""
+    from octolyzer import utils
+
+    vol_path, result_dir = Path(vol_path), Path(result_dir)
+    fname = vol_path.stem
+    try:
+        bscans, metadata, slo_output, layer_pairwise, load_log, acquisition = utils.load_volfile(
+            str(vol_path),
+            preprocess=False,
+            custom_maps=[],
+            logging=[],
+            verbose=False,
+            return_acquisition=True,
+        )
+    except Exception:
+        return None
+
+    n_scans, height, width = bscans.shape
+    traces = {}
+    try:
+        results = read_results(result_dir, fname)
+        saved_traces = results.get("traces") or {}
+        layer_names = results.get("layer_names") or {}
+        measurements = results.get("measurements") or {}
+    except (FileNotFoundError, OSError, ValueError):
+        saved_traces = {}
+        layer_names = {}
+        measurements = {}
+
+    # Heidelberg retinal layers are returned as [slice][upper/lower][x,y].
+    for pair_name, pair_slices in (layer_pairwise or {}).items():
+        layers = str(pair_name).split("_")
+        for layer_index, layer_name in enumerate(layers):
+            if layer_name in traces or layer_index >= 2:
+                continue
+            values = np.full((n_scans, width), np.nan, dtype=np.float64)
+            for slice_index, pair in enumerate(pair_slices):
+                if slice_index >= n_scans or layer_index >= len(pair):
+                    continue
+                trace = np.asarray(pair[layer_index])
+                if trace.ndim != 2 or trace.shape[1] < 2:
+                    continue
+                xs = np.rint(trace[:, 0]).astype(int)
+                ys = trace[:, 1].astype(np.float64)
+                valid = (xs >= 0) & (xs < width)
+                values[slice_index, xs[valid]] = ys[valid]
+            traces[layer_name] = values
+    traces.update(saved_traces)
+    traces = {key: values for key, values in traces.items() if np.asarray(values).shape == (n_scans, width)}
+
+    slo = slo_output[0]
+    raw_points = acquisition.get("points_px")
+    points = np.asarray(raw_points if raw_points is not None else [], dtype=np.float64)
+    scan_type = str(metadata.get("bscan_type") or "")
+    location = str(metadata.get("location") or "")
+    geometry = {}
+    if points.size:
+        if scan_type == "Peripapillary":
+            edge, centre = points[0]
+            geometry = {
+                "circle": {
+                    "cx": float(centre[0]),
+                    "cy": float(centre[1]),
+                    "r": float(abs(centre[0] - edge[0])),
+                }
+            }
+        else:
+            geometry = {"lines": [[float(v) for v in line.reshape(-1)] for line in points]}
+
+    xs, ys = _numbers(metadata.get("bscan_fovea_x")), _numbers(metadata.get("bscan_fovea_y"))
+    foveas = [None] * n_scans
+    if len(xs) == n_scans and len(ys) == n_scans:
+        foveas = [[x, y] if (x or y) else None for x, y in zip(xs, ys)]
+
+    unavailable = []
+    if not traces:
+        unavailable.append("Layer boundaries")
+    vessels = read_vessels(result_dir, fname, bscans.shape)
+    if vessels is None and location != "peripapillary":
+        unavailable.append("Choroid vessels")
+    slo_masks = read_slo_masks(result_dir, fname, slo.shape)
+    fovea_mask = slo_masks.pop("fovea", None)
+    slo_fovea = _point(metadata, "slo_fovea_x", "slo_fovea_y")
+    if slo_fovea is None and fovea_mask is not None:
+        rows, columns = np.nonzero(fovea_mask)
+        if rows.size:
+            slo_fovea = [float(columns.mean()), float(rows.mean())]
+    if "vessels" not in slo_masks:
+        unavailable.append("SLO vessel segmentations")
+
+    from .builder import read_issues
+
+    return {
+        "filename": fname,
+        "issues": read_issues(result_dir, fname),
+        "source": str(metadata.get("Filename") or vol_path.name),
+        "scan_type": scan_type,
+        "location": location,
+        "eye": str(metadata.get("eye") or ""),
+        "failed": True,
+        "n_scans": n_scans,
+        "bscans": bscans,
+        "bscan_shape": (height, width),
+        "bscan_scale": (
+            float(metadata.get("bscan_scale_x") or 1.0),
+            float(metadata.get("bscan_scale_y") or 1.0),
+            float(metadata.get("bscan_scale_z") or 0.0),
+        ),
+        "quality": [_clean(np.float64(value)) for value in acquisition.get("quality") or []],
+        "traces": traces,
+        "layer_names": layer_names,
+        "vessels": vessels,
+        "foveas": foveas,
+        "fovea_slice": n_scans // 2 if n_scans else 0,
+        "roi_um": None,
+        "acquisition": geometry,
+        "slo": slo,
+        "slo_scale": float(metadata.get("slo_scale_xy") or 1.0),
+        "slo_masks": slo_masks,
+        "slo_fovea": slo_fovea,
+        "optic_disc": None,
+        "maps": [],
+        "grid": None,
+        "metadata": metadata,
+        "measurements": measurements,
+        "log": [str(line) for line in (log or [])] + list(load_log or []),
         "unavailable": unavailable,
     }

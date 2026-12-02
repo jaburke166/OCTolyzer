@@ -85,15 +85,10 @@ class GuiWidgetTests(unittest.TestCase):
         self.assertEqual(editor.widgets["choroid_measure_type"].currentText(), "perpendicular")
         editor.deleteLater()
 
-    def test_review_files_toggle_follows_configuration(self):
+    def test_review_files_are_always_enabled_without_gui_toggle(self):
         editor = ConfigEditor(Path("config.txt"))
-        self.assertTrue(editor.widgets["save_review_html"].isChecked())
-        self.assertEqual(editor.values()["save_review_html"], "1")
-
-        editor.widgets["save_review_html"].setChecked(False)
-        self.assertEqual(editor.values()["save_review_html"], "0")
-        editor.reset()
-        self.assertTrue(editor.widgets["save_review_html"].isChecked())
+        self.assertNotIn("save_review_html", editor.widgets)
+        self.assertNotIn("save_review_html", editor.values())
         editor.deleteLater()
 
     def test_template_paths_are_empty_by_default(self):
@@ -182,7 +177,99 @@ class GuiWidgetTests(unittest.TestCase):
             self.assertTrue(window.review_button.isEnabled())
             with patch("gui.app.QDesktopServices.openUrl") as open_url:
                 window.open_review()
-            self.assertEqual(Path(open_url.call_args[0][0].toLocalFile()), hub)
+            opened = open_url.call_args[0][0]
+            self.assertTrue(opened.toString().startswith("http://127.0.0.1:"))
+        window.close()
+        self.application.processEvents()
+
+    def test_log_colours_and_filters_coded_lines(self):
+        from gui.issue_log import IssueLogView, SeverityFilterBar, line_category
+
+        self.assertEqual(line_category("[SLO-W202] SLO: Fovea not found."), "warning")
+        self.assertEqual(line_category("[OCT-E300] File: OCT analysis failed."), "error")
+        self.assertEqual(line_category("[LOAD-I005] File: Already analysed."), "info")
+        self.assertEqual(line_category("Loading models..."), "progress")
+
+        view = IssueLogView()
+        bar = SeverityFilterBar(view)
+        view.append_output("Loading models...\n[SLO-W202] SLO: Fovea")
+        self.assertEqual(view.toPlainText(), "Loading models...")
+        view.append_output(" not found.\n[OCT-E300] File: failed.\nAnalysing: 10%\rAnalysing: 50%\n")
+        self.assertEqual(view.counts(), {"error": 1, "warning": 1, "info": 0, "progress": 2})
+        self.assertIn("Analysing: 50%", view.toPlainText())
+        self.assertNotIn("10%", view.toPlainText())
+        block = view.document().findBlockByNumber(1)
+        colour = block.begin().fragment().charFormat().foreground().color().name()
+        self.assertEqual(colour, "#f3c766")
+
+        bar.buttons["progress"].setChecked(False)
+        bar.buttons["warning"].setChecked(False)
+        self.assertEqual(view.toPlainText(), "[OCT-E300] File: failed.")
+        self.assertIn("Loading models...", view.full_text())
+        bar.buttons["warning"].setChecked(True)
+        self.assertIn("[SLO-W202] SLO: Fovea not found.", view.toPlainText())
+        bar.deleteLater()
+        view.deleteLater()
+        self.application.processEvents()
+
+    def test_issue_summary_lists_run_issues(self):
+        from octolyzer import issues
+
+        from gui.issue_log import IssueSummaryDialog, run_summary, summary_message
+
+        window = MainWindow(Path.cwd())
+        loop = QEventLoop()
+        if window.discovery_thread is not None:
+            window.discovery_thread.finished.connect(loop.quit)
+            loop.exec()
+        self.application.processEvents()
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            output = Path(temporary_directory)
+            (output / "a").mkdir()
+            (output / "a" / "a_debug.log").write_text("Traceback", encoding="utf-8")
+            records = [
+                issues.make_issue("MAP-W401", bscan=34, layer="ILM_RNFL", file="a.vol"),
+                issues.make_issue("OCT-E300", file="b.vol", debug_log="a/a_debug.log"),
+                issues.make_issue("LOAD-I005", file="c.vol"),
+            ]
+            issues.write_json(output / "issues.json", records, ["a.vol", "b.vol", "c.vol"])
+            counts = run_summary(output)
+            self.assertEqual(counts["failed"], 1)
+            self.assertEqual(summary_message(counts), "3 file(s): 1 failed, 1 with warnings.")
+
+            dialog = IssueSummaryDialog(output, Path.cwd())
+            tree = dialog.tree
+            # Grouped by file name, sorted alphabetically; info messages hidden
+            self.assertEqual([tree.topLevelItem(i).text(0) for i in range(tree.topLevelItemCount())],
+                             ["a.vol", "b.vol"])
+            first = tree.topLevelItem(0).child(0)
+            self.assertEqual(first.text(0), "B-scan 34")
+            self.assertEqual(first.text(1), "MAP-W401")
+            self.assertEqual(first.text(2), "RNFL segmentation missing")
+            self.assertEqual(tree.topLevelItem(1).text(1), "Failed")
+            self.assertEqual(tree.topLevelItem(1).text(2), "1 error(s)")
+            self.assertTrue(tree.topLevelItem(0).isExpanded())
+            dialog.collapse_button.click()
+            self.assertFalse(tree.topLevelItem(0).isExpanded())
+            dialog.expand_button.click()
+            self.assertTrue(tree.topLevelItem(1).isExpanded())
+            tree.setCurrentItem(tree.topLevelItem(1).child(0))
+            self.assertTrue(dialog.debug_button.isEnabled())
+            tree.setCurrentItem(first)
+            self.assertFalse(dialog.debug_button.isEnabled())
+            tree.setCurrentItem(tree.topLevelItem(0))
+            self.assertFalse(dialog.debug_button.isEnabled())
+            dialog.reject()
+            dialog.deleteLater()
+
+            window.config_editor.widgets["output_directory"].line_edit.setText(temporary_directory)
+            window._run_started_at = 0
+            with patch.object(window, "show_issue_summary") as show_summary:
+                window._analysis_completed(0, False)
+            show_summary.assert_called_once()
+            self.assertTrue(window.issues_button.isEnabled())
+            self.assertEqual(window.issues_button.text(), "2")
+            self.assertIn("1 failed", window.activity_label.text())
         window.close()
         self.application.processEvents()
 

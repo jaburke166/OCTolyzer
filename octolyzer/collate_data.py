@@ -11,7 +11,7 @@ sys.path.append(PACKAGE_PATH)
 import shutil
 import pandas as pd
 import numpy as np
-from octolyzer import key_descriptions
+from octolyzer import issues as issue_module, key_descriptions
 
 KEY_LAYER_DICT = {"ILM": "Inner Limiting Membrane",
                   "RNFL": "Retinal Nerve Fiber Layer",
@@ -111,6 +111,49 @@ def load_files(fname_path, logging_list=[], analyse_square=0, only_slo=0, only_o
 
     return outputs
 
+
+
+ISSUE_COLUMNS = ['Filename', 'Severity', 'Code', 'Location', 'B-scans', 'Layer',
+                 'Message', 'Details', 'What to do', 'Debug log']
+
+
+def issues_dataframe(result_dict):
+    """
+    Tabulate the coded issues of every analysed file, most severe first.
+
+    Parameters
+    ----------
+    result_dict : dict
+        Per-file results as passed to :func:`collate_results`; each value may have an
+        ``'issues'`` list of issue records (see :mod:`octolyzer.issues`).
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per issue with the columns in ``ISSUE_COLUMNS``.
+    """
+    rows = []
+    for fname_type, output in result_dict.items():
+        for record in output.get('issues', []) or []:
+            # Combined issues (e.g. gaps in several maps) get one row per detail
+            for detail in record.get('details') or ['']:
+                rows.append({
+                    'Filename': record.get('file') or fname_type,
+                    'Severity': record.get('severity', ''),
+                    'Code': record.get('code', ''),
+                    'Location': record.get('location', ''),
+                    'B-scans': ", ".join(str(b) for b in record.get('bscans', []) or []),
+                    'Layer': record.get('layer', ''),
+                    'Message': record.get('message', ''),
+                    'Details': detail,
+                    'What to do': record.get('hint', ''),
+                    'Debug log': record.get('debug_log', ''),
+                })
+    df = pd.DataFrame(rows, columns=ISSUE_COLUMNS)
+    if len(df):
+        order = df['Severity'].map(issue_module.SEVERITY_ORDER).fillna(3)
+        df = df.assign(_order=order).sort_values(['_order', 'Filename'], kind='stable').drop(columns='_order')
+    return df.reset_index(drop=True)
 
 
 def collate_results(result_dict, save_directory, analyse_choroid=1, analyse_slo=0):
@@ -414,6 +457,13 @@ def collate_results(result_dict, save_directory, analyse_choroid=1, analyse_slo=
     fail_df.replace(False, '', inplace=True)
     fail_df.replace(0, '', inplace=True)   
 
+    # Coded warnings/errors per file, and a count of each on the metadata sheet
+    issues_df = issues_dataframe(result_dict)
+    if 'Filename' in all_ind_df.columns:
+        severity = issues_df.groupby(['Filename', 'Severity']).size() if len(issues_df) else pd.Series(dtype=int)
+        for label, column in (('error', 'n_errors'), ('warning', 'n_warnings')):
+            all_ind_df[column] = [int(severity.get((name, label), 0)) for name in all_ind_df['Filename']]
+
     # Remove any rows in linescan and radial dataframes and a which are just -1s, i.e. fovea was not detected
     all_oct_linescan_df = all_oct_linescan_df[~(all_oct_linescan_df.iloc[:, 1:]==-1).all(axis=1)]
     all_oct_radial_df = all_oct_radial_df[~(all_oct_radial_df.iloc[:, 1:]==-1).all(axis=1)]
@@ -429,6 +479,9 @@ def collate_results(result_dict, save_directory, analyse_choroid=1, analyse_slo=
         
         # write metadata
         all_ind_df.to_excel(writer, sheet_name='metadata', index=False)
+
+        # Coded warnings and errors (see instructions/error_codes.md)
+        issues_df.to_excel(writer, sheet_name='issues', index=False)
 
         # SLO
         if all_slo_df.shape[0] > 0:

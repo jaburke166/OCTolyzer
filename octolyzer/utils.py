@@ -16,6 +16,7 @@ import eyepy
 from eyepy.core import utils as eyepy_utils
 from eyepy.io.he import vol_reader
 
+from octolyzer import issues
 from octolyzer.measure.bscan.thickness_maps import grid
 from octolyzer.measure.slo import feature_measurement
 from octolyzer.segment.octseg import choroidalyzer_inference
@@ -199,7 +200,7 @@ def load_volfile(vol_path, preprocess=False, custom_maps=[], logging=[], verbose
     retinal_layer_raw = voldata.layers
     N_rlayers = len(retinal_layer_raw)
     if N_rlayers == 2:
-        msg = ".vol file only has ILM and BM layer segmentations."
+        msg = issues.report("LOAD-W010")
     elif N_rlayers == 17:
         msg = ".vol file contains all retinal layer segmentations."
     else:
@@ -224,7 +225,7 @@ def load_volfile(vol_path, preprocess=False, custom_maps=[], logging=[], verbose
             for name, i in SEG_MAPPING.items():
                 msg = None
                 if i >= retinal_layer_raw.shape[0]:
-                    msg = 'The volume contains less layers than expected. The naming might not be correct.'
+                    # Expected for peripapillary/radial files, which store fewer boundaries
                     break
                 retinal_layers[name] = retinal_layer_raw[i]
         
@@ -276,14 +277,13 @@ def load_volfile(vol_path, preprocess=False, custom_maps=[], logging=[], verbose
             check_segs = [trace.shape[1]==0 for trace in layer_pairwise[check_layer]]
             N_missing = int(np.sum(check_segs))
             if N_missing > 0:
-                msg = f"WARNING: Found {N_rlayers} retinal layer segmentations, but {N_missing}/{N_scans} B-scans have not been fully segmented for all retinal layers."
+                missing_bscans = [idx+1 for idx, missing in enumerate(check_segs) if missing]
+                msg = issues.report("LOAD-W012", bscans=missing_bscans, n_missing=N_missing, n_scans=N_scans)
                 logging.append(msg)
                 if verbose:
                     print(msg)    
             if N_missing > N_scans//2:
-                msg = f"""Over half of the B-scans are missing inner retinal layer segmentations.
-        Falling back to default state of only analysing whole retina, and removing inner retinal layers in output.
-        Please segment inner retinal layers for remaining scans to analyse all retinal layers."""
+                msg = issues.report("LOAD-W013")
                 logging.append(msg)
                 if verbose:
                     print(msg)
@@ -297,11 +297,9 @@ def load_volfile(vol_path, preprocess=False, custom_maps=[], logging=[], verbose
             print(msg)
     
     except Exception as e:
-        message = f"An exception of type {type(e).__name__} occurred. Error description:\n{e}"
-        tell_user = "Unexpected error locating retinal layer segmentations. Please check B-scan for quality or metadata. Ignoring retinal layers."
-        logging.extend([message, tell_user])
+        tell_user = issues.report_exception("LOAD-W014", e)
+        logging.append(tell_user)
         if verbose:
-            print(message)
             print(tell_user)
         N_rlayers = 0
         layer_key_pairwise = []
@@ -1670,61 +1668,32 @@ def plot_composite_bscans(bscan_data, vmasks, fovea_info, layer_pairwise, reshap
     plt.close()
 
 
-def print_error(e, verbose=True):
+def print_error(e, verbose=True, code="SYS-E900"):
     """
-    Generate and print detailed information about an exception, including its traceback.
+    Report an unexpected exception as a coded, user-friendly issue.
 
-    This function is used to handle unexpected errors during execution. It provides a detailed 
-    explanation of the exception type, message, and traceback information. The output is 
-    optionally printed to the console and returned as a log-friendly list of strings.
+    The full traceback is written to the debug log (see :mod:`octolyzer.issues`)
+    instead of being shown to the user.
 
     Parameters:
     ----------
     e : Exception
-        The exception instance to be analysed and logged.
+        The exception instance to be reported.
     verbose : bool, optional, default=True
-        If True, prints the error message and traceback details to the console.
+        If True, prints the message to the console.
+    code : str, optional
+        Issue code to report, ``SYS-E900`` (unexpected error) by default.
 
     Returns:
     -------
     logging_list : list of str
-        A list of strings containing the exception message and full traceback details.
-
-    Notes:
-    -----
-    - This function is typically used in robust execution contexts where errors need 
-      to be logged for debugging without halting the program.
-    - The traceback information includes the filename, function name, and line number 
-      for each level of the traceback.
-
-    Examples:
-    --------
-    >>> try:
-    ...     1 / 0
-    ... except Exception as e:
-    ...     error_log = print_error(e, verbose=True)
-    ...     # Outputs error details to the console and saves them in error_log.
+        A one-element list with the user-facing message.
     """
-    message = f"\nAn exception of type {type(e).__name__} occurred. Error description:\n{str(e)}\n"
+    message = issues.report_exception(code, e)
     if verbose:
         print(message)
-    trace = ["Full traceback:\n"]
-    if verbose:
-        print(trace[0])
-    tb = e.__traceback__
-    tb_i = 1
-    while tb is not None:
-        tb_fname = tb.tb_frame.f_code.co_filename
-        tb_func = tb.tb_frame.f_code.co_name
-        tb_lineno = tb.tb_lineno
-        tb_str = f"Traceback {tb_i} to filename\n{tb_fname}\nfor function {tb_func}(...) at line {tb_lineno}.\n"
-        if verbose:
-            print(tb_str)
-        trace.append(tb_str)
-        tb = tb.tb_next
-        tb_i += 1
-    logging_list = [message] + trace
-    return logging_list
+    return [message]
+
 
 
 def superimpose_slo_segmentation(slo, slo_vbinmap, slo_avimout, 

@@ -108,7 +108,36 @@ def _structures(data) -> list[str]:
     return present
 
 
+ISSUE_SEVERITY = {"info": 1, "warning": 2, "error": 3}
+
+
+def read_issues(result_dir, fname: str) -> list[dict]:
+    """Coded issues saved by the analysis in ``<result_dir>/<fname>_issues.json``."""
+    from octolyzer import issues as issue_module
+
+    return issue_module.read_json(Path(result_dir) / f"{fname}_issues.json").get("issues", [])
+
+
+def issue_entries(records) -> list[dict]:
+    """Compact issue records for the manifest; ``slices`` are 0-based like flags."""
+    entries = []
+    for record in records or []:
+        entries.append({
+            "code": str(record.get("code", "")),
+            "severity": ISSUE_SEVERITY.get(record.get("severity"), 1),
+            "location": str(record.get("location", "")),
+            "message": str(record.get("message", "")),
+            "hint": str(record.get("hint", "")),
+            "details": [str(line) for line in record.get("details") or []],
+            "slices": sorted({int(b) - 1 for b in record.get("bscans") or [] if int(b) > 0}),
+        })
+    entries.sort(key=lambda entry: -entry["severity"])
+    return entries
+
+
 def build_manifest(data, review_flags) -> dict:
+    bscans = data.get("bscans")
+    has_images = bscans is not None and len(bscans) > 0
     return {
         "schema": SCHEMA_VERSION,
         "generator": "OCTolyzer review",
@@ -119,8 +148,9 @@ def build_manifest(data, review_flags) -> dict:
         "eye": data.get("eye") or "",
         "n_scans": int(data.get("n_scans") or 0),
         "failed": bool(data.get("failed")),
-        "structures": ["image_quality"] if data.get("failed") else _structures(data),
+        "structures": _structures(data) if has_images else ["image_quality"],
         "flags": review_flags,
+        "issues": issue_entries(data.get("issues")),
         "severity": flag_module.severity_score(review_flags),
         "built": datetime.datetime.now().isoformat(timespec="seconds"),
     }
@@ -184,9 +214,10 @@ def _maps_payload(data) -> list[dict]:
 
 
 def build_payload(data) -> dict:
-    if data.get("failed"):
+    if data.get("failed") and data.get("bscans") is None:
         return {"failed": True, "log": data.get("log") or [], "metadata": data.get("metadata") or {}}
     return {
+        "failed": bool(data.get("failed")),
         "oct": _oct_payload(data),
         "slo": _slo_payload(data),
         "maps": _maps_payload(data),
@@ -240,9 +271,23 @@ def build_review(vol_path, output_directory, preprocess=True) -> Path:
 
 
 def build_failed_stub(vol_path, output_directory, log=None) -> Path:
-    """Write a placeholder review file so failed scans still show up in the hub."""
-    data = {"filename": Path(vol_path).stem, "source": Path(vol_path).name, "failed": True,
-            "log": [str(line) for line in (log or [])], "metadata": {}}
+    """Write a reviewable partial file, or a minimal placeholder if the .vol cannot load."""
+    from .loader import load_partial_review_data
+
+    fname = Path(vol_path).stem
+    try:
+        data = load_partial_review_data(
+            vol_path,
+            Path(output_directory) / fname,
+            log=log,
+        )
+    except Exception:
+        data = None
+    if data is not None:
+        return write_review(data, output_directory)
+    data = {"filename": fname, "source": Path(vol_path).name, "failed": True,
+            "log": [str(line) for line in (log or [])], "metadata": {},
+            "issues": read_issues(Path(output_directory) / fname, fname)}
     return write_review(data, output_directory)
 
 

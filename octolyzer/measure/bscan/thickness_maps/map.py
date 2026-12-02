@@ -14,7 +14,7 @@ from skimage.morphology import skeletonize
 from skimage.draw import polygon2mask
 from skimage import measure
 
-from octolyzer import utils
+from octolyzer import issues, utils
 from octolyzer.measure.bscan import utils as bscan_utils
 
 
@@ -104,7 +104,7 @@ def detect_angle(slo_acq,
 
     # If fovea was not located, then set it as None and use centre of acquisition ROI 
     if fovea.sum() == 0:
-        msg = 'Cannot locate fovea on OCT B-scan, defaulting fovea on SLO to the centre of OCT acquisition on SLO.'
+        msg = issues.report("MAP-W404")
         if verbose:
             print(msg)
         logging_list.append(msg)
@@ -282,7 +282,7 @@ def measure_thickness(segs, acq_centre, scale, offset=15, oct_N=768, slo_N=768,
         N_t = top_lyr.shape[0]
         N_b = bot_lyr.shape[0]
         if (N_t == 0) or (N_b == 0):
-            fail_msg = f"WARNING: B-scan {idx+1}/{N_scans} does not have a valid trace for this layer. This slice will be empty in the map"
+            fail_msg = issues.report("MAP-W401", bscan=idx+1)
             print(fail_msg)
             logging.append(fail_msg)
             ct_topStx.append(0)
@@ -335,11 +335,9 @@ def measure_thickness(segs, acq_centre, scale, offset=15, oct_N=768, slo_N=768,
             ct_acqs.append(rpe_acqx)
 
         except Exception as e:
-            msg_error = f"\nUnknown exception of type {type(e).__name__} occurred. Error description:\n{e.args[0]}"
-            msg_fail = f"Failure to measure thickness for B-scan {idx+1}/{N_scans} for current layer. Returning as 0s"
-            print(msg_error)
+            msg_fail = issues.report_exception("MAP-W405", e, bscan=idx+1)
             print(msg_fail)
-            logging.extend([msg_error, msg_fail])
+            logging.append(msg_fail)
             ct_topStx.append(0)
             ct_data.append(-1*np.ones((oct_N)))
             ct_acqs.append(acq_x)
@@ -456,7 +454,7 @@ def measure_vessels(ves_chorsegs, reg_chorsegs, acq_centre, scale, offset=15, oc
         N_t = top_chor.shape[0]
         N_b = bot_chor.shape[0]
         if (N_t == 0) or (N_b == 0):
-            fail_msg = f"WARNING: B-scan {idx+1}/{N_scans} does not have a valid trace for this layer. This slice will be empty in the map"
+            fail_msg = issues.report("MAP-W401", bscan=idx+1)
             print(fail_msg)
             logging.append(fail_msg)
             cv_topStx.append(0)
@@ -514,11 +512,9 @@ def measure_vessels(ves_chorsegs, reg_chorsegs, acq_centre, scale, offset=15, oc
             cv_fovs.append(rpe_acqx)
 
         except Exception as e:
-            msg_error = f"\nUnknown exception of type {type(e).__name__} occurred. Error description:\n{e.args[0]}"
-            msg_fail = f"Failure to measure thickness for B-scan {idx+1}/{N_scans} for current layer. Returning as 0s"
-            print(msg_error)
+            msg_fail = issues.report_exception("MAP-W405", e, bscan=idx+1)
             print(msg_fail)
-            logging.extend([msg_error, msg_fail])
+            logging.append(msg_fail)
             cv_topStx.append(0)
             cv_data.append(-1*np.ones((oct_N)))
             cvi_data.append(-1*np.ones((oct_N)))

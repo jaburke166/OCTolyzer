@@ -17,7 +17,7 @@ import matplotlib.ticker as ticker
 import pandas as pd
 import matplotlib
 
-from octolyzer import utils
+from octolyzer import issues, utils
 from octolyzer.measure.bscan import utils as bscan_utils
 
 
@@ -409,13 +409,8 @@ def create_square_grid(scalex=11.48, center=None, img_shape=(768,768), angle=0, 
     # won't be fovea/optic disc centred which may lead to unstandardised measurements.
     try:
         assert condition, f"{N_grid}x{N_grid} {cell_size}mm grid unavailable given field of view."
-    except AssertionError as msg:
-        print(msg)
-        logging.append(msg.args[0])
-        msg = f"Failed to measure square grid with a width of {grid_size/1e3}mm."
-        print(msg)
-        logging.append(msg)
-        msg = "Measuring entire SLO image, using centre of image, not fovea/optic-disc. See metadata sheet for field of view of scan."
+    except AssertionError:
+        msg = issues.report("MAP-W403", grid=f"{N_grid}x{N_grid} square", size=grid_size/1e3)
         print(msg)
         logging.append(msg)
         return np.ones(img_shape), logging
@@ -497,6 +492,75 @@ def interp_missing(ctmask):
 
     return new_ctmask
 
+
+
+# A grid region counts as having a gap only above this share of missing values (%);
+# smaller gaps are filled in silently. Gaps above GAP_WARN_PERCENT, or any gap in the
+# central ETDRS region, are warnings; others are information only.
+GAP_MIN_PERCENT = 5.0
+GAP_WARN_PERCENT = 25.0
+
+
+def _square_edge_cells(grid_subgrids, grid_kwds):
+    """Labels ("row.column") of the cells on the border of the square grid."""
+    n_grid = int(grid_kwds.get("N_grid", 8))
+    edges = set()
+    for label in grid_subgrids:
+        try:
+            row, column = (int(part) for part in str(label).split("."))
+        except ValueError:
+            continue
+        if row in (1, n_grid) or column in (1, n_grid):
+            edges.add(str(label))
+    return edges
+
+
+def report_map_gaps():
+    """
+    Report the gaps found while measuring this file's thickness-map grids as at most
+    three combined issues: MAP-W402 (large gaps), MAP-I407 (small gaps) and MAP-I406
+    (square-grid edge cells outside the scan). Each lists the affected maps as details.
+
+    Returns
+    -------
+    list of str
+        Lines for the processing log (each issue followed by its details).
+    """
+    large, small, edges = {}, {}, {}
+    worst = (0.0, "")
+    for entry in issues.take("map_gaps"):
+        name = f"{issues.layer_name(entry['layer']) or 'Map'}, {entry['grid']} grid"
+        interior, outside = [], []
+        for percent, region, is_edge in entry["regions"]:
+            if percent < GAP_MIN_PERCENT:
+                continue
+            (outside if is_edge else interior).append((percent, region))
+        if interior:
+            serious = max(p for p, _ in interior) >= GAP_WARN_PERCENT or any(r == "central" for _, r in interior)
+            (large if serious else small)[name] = interior
+            if serious:
+                top = max(interior)
+                if top[0] > worst[0]:
+                    worst = (top[0], f"{name} {top[1]} {top[0]:g}%")
+        if outside:
+            edges[name] = outside
+
+    def details(groups):
+        return [f"{name}: " + ", ".join(f"{region} {percent:g}%" for percent, region in sorted(regions, reverse=True))
+                for name, regions in groups.items()]
+
+    lines = []
+    if large:
+        lines.append(issues.report("MAP-W402", n_maps=len(large), worst=worst[1], details=details(large)))
+        lines.extend(f"    - {d}" for d in details(large))
+    if small:
+        top = max(p for regions in small.values() for p, _ in regions)
+        lines.append(issues.report("MAP-I407", n_maps=len(small), worst_percent=f"{top:g}", details=details(small)))
+        lines.extend(f"    - {d}" for d in details(small))
+    if edges:
+        lines.append(issues.report("MAP-I406", n_maps=len(edges), details=details(edges)))
+        lines.extend(f"    - {d}" for d in details(edges))
+    return lines
 
 
 def measure_grid(thick_map, fovea, scale, eye, interp=True, rotate=0,
@@ -615,6 +679,7 @@ def measure_grid(thick_map, fovea, scale, eye, interp=True, rotate=0,
     if interp:
         grid_dict = {}
         gridvol_dict = {}
+        missing_regions = []
 
         # Loop over subfield binary masks and labelling
         for sub,mask in zip(grid_subgrids, grid_masks):
@@ -624,10 +689,8 @@ def measure_grid(thick_map, fovea, scale, eye, interp=True, rotate=0,
             # Check for missing values, replace -1s to NaNs and interpolate using nearest neighbour
             # output to end-user proportion of missing data relative to the size of the subfield.
             if np.any(mapmask[bool_mask] == -1):
-                prop_missing = np.round(100*np.sum(mapmask[bool_mask] == -1) / bool_mask.sum(),2)
-                msg = f"{prop_missing}% missing values in {sub} region in {measure_type} grid. Interpolating using nearest neighbour."
-                logging_list.append(msg)
-                logging.warning(msg)
+                prop_missing = np.round(100*np.sum(mapmask[bool_mask] == -1) / bool_mask.sum(),1)
+                missing_regions.append((prop_missing, str(sub).replace("_", " ")))
                 mapmask[~bool_mask] = 0
                 mapmask[mapmask == -1] = np.nan
                 mapmask = interp_missing(mapmask)
@@ -639,6 +702,16 @@ def measure_grid(thick_map, fovea, scale, eye, interp=True, rotate=0,
             if dtype == np.uint64:
                 gridvol_dict[sub] = np.round((delta_xy*subr_vals).sum(),3)
             grid_dict[sub] = np.round(dtype(subr_vals.mean()),round_idx)
+
+        # Gaps are reported once per file by report_map_gaps(), after all maps are measured
+        if missing_regions:
+            edge_cells = _square_edge_cells(grid_subgrids, grid_kwds) if measure_type == "square" else set()
+            issues.accumulate("map_gaps", {
+                "layer": issues.context_value("layer"),
+                "grid": "ETDRS" if measure_type == "etdrs" else measure_type,
+                "regions": [(percent, name, name.replace(" ", "_") in edge_cells or name in edge_cells)
+                            for percent, name in missing_regions],
+            })
 
         # Work out average thickness in the entire grid
         for mapmask in all_subr_vals:

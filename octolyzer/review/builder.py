@@ -152,6 +152,7 @@ def build_manifest(data, review_flags) -> dict:
         "flags": review_flags,
         "issues": issue_entries(data.get("issues")),
         "severity": flag_module.severity_score(review_flags),
+        "choroid_metrics": data.get("choroid_metrics"),
         "built": datetime.datetime.now().isoformat(timespec="seconds"),
     }
 

@@ -201,6 +201,22 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(first["slices"], [1])
         self.assertEqual(manifest["issues"][1]["severity"], 1)
 
+    def test_manifest_includes_choroid_edit_metrics(self):
+        data = synthetic_data()
+        data["choroid_metrics"] = {
+            "available": True,
+            "relative_thickness_change_pct": -3.5,
+            "net_area_change_pct": -2.0,
+            "latest_region_area_mm2": 1.25,
+            "region_iou": 0.92,
+            "dice_coefficient": 0.96,
+            "latest_choroid_volume_mm3": 0.8,
+            "edited_bscans": 2,
+            "total_bscans": 3,
+        }
+        manifest = json.loads(MANIFEST.search(builder.render_html(data)).group(1))
+        self.assertEqual(manifest["choroid_metrics"], data["choroid_metrics"])
+
     def test_failed_stub_shows_the_error_code(self):
         from octolyzer import issues
 

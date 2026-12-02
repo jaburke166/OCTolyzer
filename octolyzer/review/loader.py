@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 import pandas as pd
 
+from octolyzer import corrections
 from .flags import order_layers
 
 VESSEL_THRESHOLD = 0.5
@@ -288,6 +289,7 @@ def load_review_data(vol_path, result_dir, preprocess=True) -> dict:
         "measurements": results["measurements"],
         "log": log,
         "unavailable": unavailable,
+        "choroid_metrics": corrections.choroid_edit_metrics(result_dir),
     }
 
 
@@ -419,4 +421,5 @@ def load_partial_review_data(vol_path, result_dir, log=None) -> dict | None:
         "measurements": measurements,
         "log": [str(line) for line in (log or [])] + list(load_log or []),
         "unavailable": unavailable,
+        "choroid_metrics": corrections.choroid_edit_metrics(result_dir),
     }

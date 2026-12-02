@@ -28,6 +28,8 @@ CORRECTIONS_DIR = "corrections"
 MANIFEST_FILENAME = "corrections.json"
 SLO_BINARY_FILENAME = "slo_binary.png"
 SLO_AVOD_FILENAME = "slo_avod.png"
+BASELINE_FILENAME = "baseline_choroid.npz"
+BASELINE_METADATA_FILENAME = "baseline_choroid.json"
 SCHEMA_VERSION = 1
 
 AVOD_ARTERY = 191
@@ -53,6 +55,182 @@ def slo_binary_path(scan_dir: str | Path) -> Path:
 
 def slo_avod_path(scan_dir: str | Path) -> Path:
     return corrections_dir(scan_dir) / SLO_AVOD_FILENAME
+
+
+def baseline_choroid_path(scan_dir: str | Path) -> Path:
+    return corrections_dir(scan_dir) / BASELINE_FILENAME
+
+
+def baseline_choroid_metadata_path(scan_dir: str | Path) -> Path:
+    return corrections_dir(scan_dir) / BASELINE_METADATA_FILENAME
+
+
+def ensure_choroid_baseline(
+    scan_dir: str | Path,
+    boundary_arrays: dict[str, Any],
+    *,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+    scale_z: float = 0.0,
+) -> bool:
+    """Freeze the first automatic choroid segmentation, if one is available."""
+    path = baseline_choroid_path(scan_dir)
+    if path.is_file():
+        return False
+    upper = np.asarray(boundary_arrays.get("CHORupper") or [], dtype=np.float64)
+    lower = np.asarray(boundary_arrays.get("CHORlower") or [], dtype=np.float64)
+    if upper.ndim != 2 or lower.ndim != 2 or upper.shape != lower.shape:
+        return False
+    if not np.any(np.isfinite(upper)) or not np.any(np.isfinite(lower)):
+        return False
+    folder = corrections_dir(scan_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    current = read_manifest(scan_dir)
+    np.savez_compressed(path, CHORupper=upper, CHORlower=lower)
+    baseline_choroid_metadata_path(scan_dir).write_text(
+        json.dumps(
+            {
+                "schema": SCHEMA_VERSION,
+                "created_at": _utc_now(),
+                "scale_x_um": float(scale_x),
+                "scale_y_um": float(scale_y),
+                "scale_z_um": float(scale_z),
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return True
+
+
+def load_choroid_baseline(scan_dir: str | Path) -> dict[str, np.ndarray] | None:
+    path = baseline_choroid_path(scan_dir)
+    if not path.is_file():
+        return None
+    try:
+        with np.load(path, allow_pickle=False) as archive:
+            upper = np.asarray(archive["CHORupper"], dtype=np.float64)
+            lower = np.asarray(archive["CHORlower"], dtype=np.float64)
+    except (OSError, KeyError, ValueError):
+        return None
+    if upper.ndim != 2 or lower.shape != upper.shape:
+        return None
+    return {"CHORupper": upper, "CHORlower": lower}
+
+
+def _baseline_scale(scan_dir: str | Path) -> tuple[float, float, float]:
+    metadata_path = baseline_choroid_metadata_path(scan_dir)
+    if metadata_path.is_file():
+        try:
+            data = json.loads(metadata_path.read_text(encoding="utf-8"))
+            return (
+                float(data.get("scale_x_um") or 1.0),
+                float(data.get("scale_y_um") or 1.0),
+                float(data.get("scale_z_um") or 0.0),
+            )
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+    return 1.0, 1.0, 0.0
+
+
+def choroid_edit_metrics(scan_dir: str | Path) -> dict[str, Any]:
+    """Compare latest curves against the immutable first automatic segmentation."""
+    manifest = read_manifest(scan_dir)
+    edited = _sanitize_choroid_boundaries(manifest.get("choroid_boundaries"))
+    baseline = load_choroid_baseline(scan_dir)
+    total_bscans = (
+        int(next(iter(baseline.values())).shape[0])
+        if baseline
+        else int(manifest.get("choroid_total_bscans") or 0)
+    )
+    summary: dict[str, Any] = {
+        "available": baseline is not None,
+        "relative_thickness_change_pct": None,
+        "net_area_change_pct": None,
+        "latest_region_area_mm2": None,
+        "region_iou": None,
+        "dice_coefficient": None,
+        "latest_choroid_volume_mm3": None,
+        "edited_bscans": len(edited),
+        "total_bscans": total_bscans,
+    }
+    if baseline is None:
+        return summary
+
+    original_upper = baseline["CHORupper"].copy()
+    original_lower = baseline["CHORlower"].copy()
+    latest_upper = original_upper.copy()
+    latest_lower = original_lower.copy()
+    for slice_index, layers in edited.items():
+        index = int(slice_index)
+        if 0 <= index < latest_upper.shape[0]:
+            if "CHORupper" in layers:
+                latest_upper[index, : len(layers["CHORupper"])] = layers["CHORupper"]
+            if "CHORlower" in layers:
+                latest_lower[index, : len(layers["CHORlower"])] = layers["CHORlower"]
+
+    scale_x, scale_y, scale_z = _baseline_scale(scan_dir)
+    pixel_area_um2 = max(scale_x, 1e-12) * max(scale_y, 1e-12)
+    original_thickness = original_lower - original_upper
+    latest_thickness = latest_lower - latest_upper
+    valid_original = np.isfinite(original_thickness) & (original_thickness > 0)
+    valid_latest = np.isfinite(latest_thickness) & (latest_thickness > 0)
+    valid_both = valid_original & valid_latest
+    if not np.any(valid_both):
+        return summary
+
+    original_area_px = float(original_thickness[valid_both].sum())
+    latest_area_px = float(latest_thickness[valid_both].sum())
+    intersection_px = float(
+        np.maximum(
+            0.0,
+            np.minimum(original_lower[valid_both], latest_lower[valid_both])
+            - np.maximum(original_upper[valid_both], latest_upper[valid_both]),
+        ).sum()
+    )
+    union_px = original_area_px + latest_area_px - intersection_px
+    latest_slice_areas_mm2 = []
+    for row in latest_thickness:
+        valid = np.isfinite(row) & (row > 0)
+        latest_slice_areas_mm2.append(float(row[valid].sum() * pixel_area_um2 / 1_000_000.0))
+
+    summary.update(
+        {
+            "relative_thickness_change_pct": (
+                float(
+                    np.mean(
+                        (latest_thickness[valid_both] / original_thickness[valid_both] - 1.0)
+                        * 100.0
+                    )
+                )
+                if original_area_px > 0
+                else None
+            ),
+            "net_area_change_pct": (
+                ((latest_area_px - original_area_px) / original_area_px) * 100.0
+                if original_area_px > 0
+                else None
+            ),
+            "latest_region_area_mm2": (
+                float(np.mean(latest_slice_areas_mm2))
+                if latest_slice_areas_mm2
+                else None
+            ),
+            "region_iou": float(intersection_px / union_px) if union_px > 0 else None,
+            "dice_coefficient": (
+                float(2.0 * intersection_px / (original_area_px + latest_area_px))
+                if original_area_px + latest_area_px > 0
+                else None
+            ),
+            "latest_choroid_volume_mm3": (
+                float(np.trapezoid(latest_slice_areas_mm2) * scale_z / 1000.0)
+                if len(latest_slice_areas_mm2) > 1 and scale_z > 0
+                else None
+            ),
+        }
+    )
+    return summary
 
 
 def legacy_nifti_annotations(scan_dir: str | Path, fname: str) -> list[Path]:
@@ -185,7 +363,12 @@ def _sanitize_choroid_boundaries(boundaries: Any) -> dict[str, dict[str, list[fl
     return cleaned
 
 
-def load_corrections(scan_dir: str | Path, *, include_masks: bool = False) -> dict[str, Any]:
+def load_corrections(
+    scan_dir: str | Path,
+    *,
+    include_masks: bool = False,
+    include_baseline: bool = False,
+) -> dict[str, Any]:
     """Load saved corrections for a scan (suitable for JSON API responses)."""
     data = read_manifest(scan_dir)
     result: dict[str, Any] = {
@@ -199,10 +382,18 @@ def load_corrections(scan_dir: str | Path, *, include_masks: bool = False) -> di
         "choroid_boundaries": _sanitize_choroid_boundaries(data.get("choroid_boundaries")),
         "has_slo_binary": slo_binary_path(scan_dir).is_file(),
         "has_slo_avod": slo_avod_path(scan_dir).is_file(),
+        "choroid_metrics": choroid_edit_metrics(scan_dir),
     }
     if include_masks:
         result["slo_binary_png"] = _encode_png_base64(slo_binary_path(scan_dir))
         result["slo_avod_png"] = _encode_png_base64(slo_avod_path(scan_dir))
+    if include_baseline:
+        baseline = load_choroid_baseline(scan_dir)
+        result["choroid_baseline"] = (
+            {key: values.tolist() for key, values in baseline.items()}
+            if baseline is not None
+            else None
+        )
     return result
 
 
@@ -210,8 +401,21 @@ def save_corrections(scan_dir: str | Path, payload: dict[str, Any]) -> dict[str,
     """Save or update interactive corrections for a scan and mark them pending."""
     folder = corrections_dir(scan_dir)
     folder.mkdir(parents=True, exist_ok=True)
-
     current = read_manifest(scan_dir)
+
+    if isinstance(payload.get("choroid_baseline"), dict):
+        scale = payload.get("choroid_scale") or [1.0, 1.0, 0.0]
+        if len(scale) == 3:
+            ensure_choroid_baseline(
+                scan_dir,
+                payload["choroid_baseline"],
+                scale_x=float(scale[0]),
+                scale_y=float(scale[1]),
+                scale_z=float(scale[2]),
+            )
+    if payload.get("choroid_total_bscans") is not None:
+        current["choroid_total_bscans"] = int(payload["choroid_total_bscans"])
+
     reset = payload.get("reset")
     if reset == "all":
         current = {}

@@ -90,6 +90,47 @@ class CorrectionsStoreTests(unittest.TestCase):
         self.assertTrue(np.all(mask[10:16, 0:3] == 1.0))
         self.assertEqual(float(mask[:, 3].sum()), 0.0)
 
+    def test_choroid_metrics_always_compare_latest_to_frozen_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scan_dir = Path(tmp) / "Scan_1"
+            scan_dir.mkdir()
+            baseline = {
+                "CHORupper": [[10.0] * 4, [10.0] * 4],
+                "CHORlower": [[20.0] * 4, [20.0] * 4],
+            }
+            corrections.ensure_choroid_baseline(
+                scan_dir, baseline, scale_x=10.0, scale_y=10.0, scale_z=100.0
+            )
+            corrections.save_corrections(
+                scan_dir,
+                {
+                    "choroid_total_bscans": 2,
+                    "choroid_boundaries": {
+                        "0": {"CHORupper": [10.0] * 4, "CHORlower": [15.0] * 4}
+                    },
+                },
+            )
+            first = corrections.choroid_edit_metrics(scan_dir)
+            self.assertAlmostEqual(first["relative_thickness_change_pct"], -25.0, places=6)
+            self.assertAlmostEqual(first["net_area_change_pct"], -25.0, places=6)
+            self.assertAlmostEqual(first["dice_coefficient"], 6.0 / 7.0, places=6)
+            self.assertAlmostEqual(first["region_iou"], 0.75, places=6)
+
+            # A second edit must still be compared to the immutable baseline,
+            # not to the first edited version.
+            corrections.save_corrections(
+                scan_dir,
+                {
+                    "choroid_boundaries": {
+                        "0": {"CHORupper": [10.0] * 4, "CHORlower": [12.0] * 4}
+                    }
+                },
+            )
+            second = corrections.choroid_edit_metrics(scan_dir)
+            self.assertAlmostEqual(second["relative_thickness_change_pct"], -40.0, places=6)
+            self.assertEqual(second["edited_bscans"], 1)
+            self.assertEqual(second["total_bscans"], 2)
+
     def test_sanitise_archives_and_restores_corrections_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

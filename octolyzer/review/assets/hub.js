@@ -4,7 +4,11 @@
 const STRUCTURES = ['retinal_layers', 'choroid_boundary', 'choroid_vessels', 'oct_fovea', 'slo_vessels',
   'artery_vein', 'optic_disc', 'slo_fovea', 'image_quality'];
 const COLUMNS = ['Filename', 'scan_type', 'eye', 'verdict', ...STRUCTURES.map((id) => `flag_${id}`),
-  'note', 'auto_flags', 'severity', 'reviewer', 'timestamp'];
+  'note', 'auto_flags', 'severity',
+  'choroid_relative_thickness_change_pct', 'choroid_net_area_change_pct',
+  'choroid_latest_region_area_mm2', 'choroid_region_iou', 'choroid_dice_coefficient',
+  'choroid_latest_volume_mm3', 'choroid_edited_bscans', 'choroid_total_bscans',
+  'reviewer', 'timestamp'];
 const CSV_NAME = 'qc_review.csv';
 const MANIFEST = /<script type="application\/json" id="octolyzer-manifest">([\s\S]*?)<\/script>/;
 const MANIFEST_WINDOW = 65536;
@@ -96,8 +100,44 @@ function setVerdict(entry, verdict) {
       severity: entry.manifest.severity || 0, reviewer: state.reviewer, timestamp: new Date().toISOString(),
     };
     for (const id of STRUCTURES) row[`flag_${id}`] = verdict.flags && verdict.flags[id] ? 1 : 0;
+    const metrics = entry.manifest.choroid_metrics || {};
+    row.choroid_relative_thickness_change_pct = metrics.relative_thickness_change_pct ?? '';
+    row.choroid_net_area_change_pct = metrics.net_area_change_pct ?? '';
+    row.choroid_latest_region_area_mm2 = metrics.latest_region_area_mm2 ?? '';
+    row.choroid_region_iou = metrics.region_iou ?? '';
+    row.choroid_dice_coefficient = metrics.dice_coefficient ?? '';
+    row.choroid_latest_volume_mm3 = metrics.latest_choroid_volume_mm3 ?? '';
+    row.choroid_edited_bscans = metrics.edited_bscans ?? '';
+    row.choroid_total_bscans = metrics.total_bscans ?? '';
     state.rows.set(key, row);
   }
+  scheduleSave();
+}
+
+function updateChoroidCsvMetrics(entry) {
+  const metrics = entry.manifest.choroid_metrics;
+  if (!metrics) return;
+  const key = rowKey(source(entry), state.reviewer);
+  const row = state.rows.get(key) || {
+    Filename: source(entry),
+    scan_type: entry.manifest.scan_type,
+    eye: entry.manifest.eye,
+    verdict: '',
+    note: '',
+    auto_flags: [...(entry.manifest.flags || []).map((flag) => flag.id)].join(';'),
+    severity: entry.manifest.severity || 0,
+    reviewer: state.reviewer,
+  };
+  row.choroid_relative_thickness_change_pct = metrics.relative_thickness_change_pct ?? '';
+  row.choroid_net_area_change_pct = metrics.net_area_change_pct ?? '';
+  row.choroid_latest_region_area_mm2 = metrics.latest_region_area_mm2 ?? '';
+  row.choroid_region_iou = metrics.region_iou ?? '';
+  row.choroid_dice_coefficient = metrics.dice_coefficient ?? '';
+  row.choroid_latest_volume_mm3 = metrics.latest_choroid_volume_mm3 ?? '';
+  row.choroid_edited_bscans = metrics.edited_bscans ?? '';
+  row.choroid_total_bscans = metrics.total_bscans ?? '';
+  row.timestamp = new Date().toISOString();
+  state.rows.set(key, row);
   scheduleSave();
 }
 function serialise() {
@@ -392,6 +432,7 @@ window.addEventListener('message', (event) => {
   else if (message.type === 'panel') toggleSidebar();
   else if (message.type === 'recomputed' && state.current) {
     if (message.manifest) state.current.manifest = message.manifest;
+    updateChoroidCsvMetrics(state.current);
     state.current.has_corrections = Boolean(message.has_corrections);
     renderList();
     setStatus(`Recomputed ${state.current.manifest.filename}`);

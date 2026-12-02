@@ -238,7 +238,9 @@ class ReviewServer:
                         self._send_json(400, {"error": "Invalid scan name."})
                         return
                     data = corrections.load_corrections(
-                        server_ref.output_dir / scan, include_masks=True
+                        server_ref.output_dir / scan,
+                        include_masks=True,
+                        include_baseline=True,
                     )
                     self._send_json(200, data)
                     return
@@ -343,6 +345,7 @@ class ReviewServer:
                             "result": result,
                             "manifest": manifest,
                             "has_corrections": corrections.has_any_corrections(scan_dir),
+                            "choroid_metrics": corrections.choroid_edit_metrics(scan_dir),
                         },
                     )
                     return

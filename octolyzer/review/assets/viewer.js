@@ -166,6 +166,13 @@ class Pane {
     this.host.addEventListener('pointerdown', (event) => {
       const rect = this.host.getBoundingClientRect();
       const sx = event.clientX - rect.left, sy = event.clientY - rect.top;
+      if ((edit.active && edit.spacePan) || event.button === 1) {
+        drag = { x: event.clientX, y: event.clientY, moved: true };
+        this.host.classList.add('dragging');
+        this.host.setPointerCapture(event.pointerId);
+        event.preventDefault();
+        return;
+      }
       if (event.button === 0 && !event.altKey && this.onEditPointer) {
         const [ix, iy] = this.toImage(sx, sy);
         if (this.onEditPointer('down', event, ix, iy, sx, sy)) {
@@ -217,7 +224,22 @@ class Pane {
       }
     });
     this.host.addEventListener('pointerleave', () => { if (this.onHover) this.onHover(null); });
-    this.host.addEventListener('dblclick', () => { this.fit(); this.drawAll(); });
+    this.host.addEventListener('dblclick', (event) => {
+      if (this.onEditPointer) {
+        const rect = this.host.getBoundingClientRect();
+        const sx = event.clientX - rect.left, sy = event.clientY - rect.top;
+        const [ix, iy] = this.toImage(sx, sy);
+        if (this.onEditPointer('dblclick', event, ix, iy, sx, sy)) return;
+      }
+      if (!edit.active) { this.fit(); this.drawAll(); }
+    });
+    this.host.addEventListener('contextmenu', (event) => {
+      if (!this.onEditPointer) return;
+      const rect = this.host.getBoundingClientRect();
+      const sx = event.clientX - rect.left, sy = event.clientY - rect.top;
+      const [ix, iy] = this.toImage(sx, sy);
+      if (this.onEditPointer('contextmenu', event, ix, iy, sx, sy)) event.preventDefault();
+    });
     this.host.addEventListener('wheel', (event) => {
       event.preventDefault();
       if (this.onScroll && !event.ctrlKey && !event.metaKey && this.onScroll(event.deltaY)) return;
@@ -437,6 +459,24 @@ function drawTrace(ctx, pane, key, first, last) {
   ctx.strokeStyle = color(key);
   ctx.stroke();
 }
+function drawBaselineTrace(ctx, pane, key, first, last) {
+  const values = edit.choroidBaseline && edit.choroidBaseline[key] && edit.choroidBaseline[key][state.slice];
+  if (!values) return;
+  ctx.save();
+  ctx.beginPath();
+  ctx.setLineDash([5, 4]);
+  ctx.globalAlpha = 0.75;
+  let pen = false;
+  for (let i = first; i <= last; i++) {
+    const y = Number(values[i]);
+    if (!Number.isFinite(y)) { pen = false; continue; }
+    const [sx, sy] = pane.toScreen(i + 0.5, y + 0.5);
+    if (pen) ctx.lineTo(sx, sy); else { ctx.moveTo(sx, sy); pen = true; }
+  }
+  ctx.strokeStyle = color(key);
+  ctx.stroke();
+  ctx.restore();
+}
 function drawFill(ctx, pane, upper, lower, first, last) {
   const base = state.slice * N;
   let run = [];
@@ -494,6 +534,15 @@ function drawOct(ctx, pane) {
     }
     ctx.lineWidth = prefs.lineWidth;
     for (const item of oct.layers) if (visible(item.key)) drawTrace(ctx, pane, item.key, first, last);
+    if (edit.active && (edit.target === 'CHORupper' || edit.target === 'CHORlower')) {
+      if (!oct.layers.some((item) => item.key === edit.target) && traces[edit.target]) {
+        drawTrace(ctx, pane, edit.target, first, last);
+      }
+    }
+    if (edit.active && edit.choroidBaseline) {
+      if (edit.target === 'CHORupper') drawBaselineTrace(ctx, pane, 'CHORupper', first, last);
+      if (edit.target === 'CHORlower') drawBaselineTrace(ctx, pane, 'CHORlower', first, last);
+    }
     if (fovea && (visible('oct_fovea') || (edit.active && edit.octFoveaEdited))) {
       strokeMarker(ctx, ...pane.toScreen(fovea[0] + 0.5, fovea[1] + 0.5), color('oct_fovea'));
     }
@@ -974,6 +1023,29 @@ function cycleMap() {
   const current = visible('map') ? (currentMap() || {}).key || '' : '';
   selectMap(keys[(keys.indexOf(current) + 1) % keys.length]);
 }
+
+function renderChoroidComparison() {
+  if (!ui.choroidMetrics) return;
+  const metrics = edit.choroidMetrics || manifest.choroid_metrics;
+  const pct = (value) => value === null || value === undefined || !Number.isFinite(Number(value)) ? '–' : `${Number(value).toFixed(2)}%`;
+  const num = (value, digits = 3) => value === null || value === undefined || !Number.isFinite(Number(value)) ? '–' : Number(value).toFixed(digits);
+  if (!metrics || !metrics.available) {
+    ui.choroidMetrics.replaceChildren(
+      h('div', { class: 'muted', text: metrics && metrics.edited_bscans ? 'Original automatic choroid unavailable; changes are saved without comparison metrics.' : 'No original automatic choroid baseline available yet.' }),
+    );
+    return;
+  }
+  ui.choroidMetrics.replaceChildren(
+    h('span', { class: 'k', text: 'Relative thickness change' }), h('span', { class: 'v', text: pct(metrics.relative_thickness_change_pct) }),
+    h('span', { class: 'k', text: 'Net area change' }), h('span', { class: 'v', text: pct(metrics.net_area_change_pct) }),
+    h('span', { class: 'k', text: 'Latest region area' }), h('span', { class: 'v', text: `${num(metrics.latest_region_area_mm2, 3)} mm²` }),
+    h('span', { class: 'k', text: 'Region IoU' }), h('span', { class: 'v', text: num(metrics.region_iou, 3) }),
+    h('span', { class: 'k', text: 'Dice coefficient' }), h('span', { class: 'v', text: num(metrics.dice_coefficient, 3) }),
+    h('span', { class: 'k', text: 'Latest choroid volume' }), h('span', { class: 'v', text: metrics.latest_choroid_volume_mm3 == null ? '– (single B-scan)' : `${num(metrics.latest_choroid_volume_mm3, 3)} mm³` }),
+    h('span', { class: 'k', text: 'Edited B-scans' }), h('span', { class: 'v', text: `${metrics.edited_bscans || 0} / ${metrics.total_bscans || S}` }),
+  );
+}
+
 function selectMap(key) {
   if (key) prefs.map = key;
   toggleLayer('map', Boolean(key));
@@ -1036,6 +1108,9 @@ function buildRail() {
   }
   ui.readout = h('div', { class: 'kv' });
   sections.push(section('readout', 'Thickness at cursor', ui.readout));
+  ui.choroidMetrics = h('div', { class: 'kv' });
+  sections.push(section('choroid-comparison', 'Choroid correction', ui.choroidMetrics));
+  updateChoroidComparison();
   const issues = manifest.issues || [];
   if (issues.length) {
     sections.push(section('issues', `Analysis messages (${issues.length})`, issueGroups(issues)));
@@ -1169,10 +1244,22 @@ function csvCell(value) {
   return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 function exportVerdict() {
-  const header = ['Filename', 'scan_type', 'eye', 'verdict', ...STRUCTURES.map(([id]) => `flag_${id}`), 'note', 'auto_flags', 'severity', 'reviewer', 'timestamp'];
+  const header = [
+    'Filename', 'scan_type', 'eye', 'verdict', ...STRUCTURES.map(([id]) => `flag_${id}`),
+    'note', 'auto_flags', 'severity',
+    'choroid_relative_thickness_change_pct', 'choroid_net_area_change_pct',
+    'choroid_latest_region_area_mm2', 'choroid_region_iou', 'choroid_dice_coefficient',
+    'choroid_latest_volume_mm3', 'choroid_edited_bscans', 'choroid_total_bscans',
+    'reviewer', 'timestamp',
+  ];
+  const metrics = edit.choroidMetrics || manifest.choroid_metrics || {};
   const row = [manifest.source || `${manifest.filename}.vol`, manifest.scan_type, manifest.eye, state.verdict.grade,
     ...STRUCTURES.map(([id]) => (state.verdict.flags[id] ? 1 : 0)), state.verdict.note,
-    [...manifest.flags.map((flag) => flag.id), ...new Set((manifest.issues || []).filter((issue) => issue.severity > 1).map((issue) => issue.code))].join(';'), manifest.severity, '', new Date().toISOString()];
+    [...manifest.flags.map((flag) => flag.id), ...new Set((manifest.issues || []).filter((issue) => issue.severity > 1).map((issue) => issue.code))].join(';'), manifest.severity,
+    metrics.relative_thickness_change_pct ?? '', metrics.net_area_change_pct ?? '',
+    metrics.latest_region_area_mm2 ?? '', metrics.region_iou ?? '', metrics.dice_coefficient ?? '',
+    metrics.latest_choroid_volume_mm3 ?? '', metrics.edited_bscans ?? '', metrics.total_bscans ?? '',
+    '', new Date().toISOString()];
   const blob = new Blob([header.map(csvCell).join(',') + '\n' + row.map(csvCell).join(',') + '\n'], { type: 'text/csv' });
   const link = h('a', { href: URL.createObjectURL(blob), download: `${manifest.filename}_qc.csv` });
   link.click();
@@ -1201,6 +1288,8 @@ function buildVerdict() {
 const HELP = [
   ['↑ ↓ / wheel', 'Previous / next B-scan'], ['[ ]', 'Previous / next flagged B-scan'],
   ['Ctrl + wheel, + −', 'Zoom'], ['Drag', 'Pan'], ['Double-click, R', 'Fit to window'],
+  ['Edit: double-click curve', 'Add a choroid control point'], ['Edit: right-click point', 'Remove a choroid control point'],
+  ['Edit: Space + drag', 'Pan while keeping Edit mode active'],
   ['1 – 9', 'Toggle OCT layer'], ['0', 'Toggle all OCT layers'], ['Space (hold)', 'Hide overlays'],
   ['S', 'Split view with clean scan'], ['X', 'Swap OCT and SLO panes'], ['E', 'Expand the main pane / show both'],
   [',  .', 'Hide or show the scan list (hub) / settings panel'], ['A', 'Pixel / 1:1 micron aspect'],
@@ -1210,6 +1299,15 @@ const HELP = [
 ];
 function handleKey(type, event) {
   const key = event.key;
+  if (key === ' ' && edit.active) {
+    edit.spacePan = type === 'keydown';
+    if (type === 'keydown' && !state.blink) {
+      for (const pane of [octPane, sloPane]) if (pane) pane.host.classList.add('panning');
+    } else if (type === 'keyup') {
+      for (const pane of [octPane, sloPane]) if (pane) pane.host.classList.remove('panning');
+    }
+    return true;
+  }
   if (type === 'keyup') {
     if (key === ' ' && state.blink) { state.blink = false; redraw(1); }
     return false;
@@ -1327,6 +1425,9 @@ const edit = {
   sloAvodEdited: false,
   choroidSlices: new Set(),
   curvePoints: {},
+  choroidBaseline: null,
+  choroidMetrics: null,
+  spacePan: false,
   curveDrag: null,
   discDrag: null,
   lastPt: null,
@@ -1467,17 +1568,182 @@ function applyCurveControlPoints(layerKey, sliceIdx = state.slice) {
   pts.sort((a, b) => a[0] - b[0]);
   const base = sliceIdx * N;
   for (let x = 0; x < N; x++) arr[base + x] = NaN;
-  for (let i = 0; i < pts.length - 1; i++) {
-    const [x0, y0] = pts[i], [x1, y1] = pts[i + 1];
-    const start = clamp(Math.round(x0), 0, N - 1);
-    const end = clamp(Math.round(x1), 0, N - 1);
-    const span = Math.max(1, end - start);
+  const samples = fitBspline(pts, Math.max(256, N * 3));
+  for (let i = 0; i + 1 < samples.length; i++) {
+    const [x0, y0] = samples[i];
+    const [x1, y1] = samples[i + 1];
+    const start = clamp(Math.ceil(Math.min(x0, x1)), 0, N - 1);
+    const end = clamp(Math.floor(Math.max(x0, x1)), 0, N - 1);
+    const span = x1 - x0;
+    if (Math.abs(span) < 1e-9) continue;
     for (let x = start; x <= end; x++) {
-      const t = (x - start) / span;
+      const t = clamp((x - x0) / span, 0, 1);
       arr[base + x] = clamp(y0 + (y1 - y0) * t, 0, M - 1);
     }
   }
+  if (samples.length) {
+    arr[base] = clamp(samples[0][1], 0, M - 1);
+    arr[base + N - 1] = clamp(samples[samples.length - 1][1], 0, M - 1);
+  }
   edit.choroidSlices.add(sliceIdx);
+  updateChoroidComparison();
+}
+
+function choroidRows(key) {
+  const values = traces[key];
+  if (!values) return null;
+  const rows = [];
+  for (let scan = 0; scan < S; scan++) {
+    rows.push(Array.from(values.subarray(scan * N, (scan + 1) * N), (value) => value === value ? Number(value) : null));
+  }
+  return rows;
+}
+
+function captureChoroidBaseline() {
+  const upper = choroidRows('CHORupper');
+  const lower = choroidRows('CHORlower');
+  if (!upper || !lower) return null;
+  return { CHORupper: upper, CHORlower: lower };
+}
+
+async function initializeChoroidEditing() {
+  edit.choroidBaseline = captureChoroidBaseline();
+  if (!SERVER) return;
+  try {
+    const saved = await SERVER.request(`/api/scans/${encodeURIComponent(manifest.filename)}/corrections`, 'GET');
+    if (saved.choroid_baseline) edit.choroidBaseline = saved.choroid_baseline;
+    edit.choroidMetrics = saved.choroid_metrics || manifest.choroid_metrics || null;
+  } catch (error) {
+    edit.choroidMetrics = manifest.choroid_metrics || null;
+  }
+  updateChoroidComparison();
+}
+
+function computeChoroidMetrics() {
+  const baseline = edit.choroidBaseline;
+  if (!baseline || !baseline.CHORupper || !baseline.CHORlower) {
+    return {
+      available: false,
+      edited_bscans: edit.choroidSlices.size,
+      total_bscans: S,
+    };
+  }
+  const latestUpper = choroidRows('CHORupper') || baseline.CHORupper;
+  const latestLower = choroidRows('CHORlower') || baseline.CHORlower;
+  let originalArea = 0, latestArea = 0, intersection = 0, relativeThicknessSum = 0, relativeThicknessCount = 0;
+  const latestSliceAreas = [];
+  for (let scan = 0; scan < S; scan++) {
+    let sliceArea = 0;
+    for (let x = 0; x < N; x++) {
+      const ou = baseline.CHORupper[scan] && Number(baseline.CHORupper[scan][x]);
+      const ol = baseline.CHORlower[scan] && Number(baseline.CHORlower[scan][x]);
+      const lu = latestUpper[scan] && Number(latestUpper[scan][x]);
+      const ll = latestLower[scan] && Number(latestLower[scan][x]);
+      const originalThickness = ol - ou;
+      const latestThickness = ll - lu;
+      if (!Number.isFinite(originalThickness) || !Number.isFinite(latestThickness) || originalThickness <= 0 || latestThickness <= 0) continue;
+      originalArea += originalThickness;
+      latestArea += latestThickness;
+      relativeThicknessSum += (latestThickness / originalThickness - 1) * 100;
+      relativeThicknessCount += 1;
+      sliceArea += latestThickness;
+      intersection += Math.max(0, Math.min(ol, ll) - Math.max(ou, lu));
+    }
+    latestSliceAreas.push(sliceArea * oct.scale_x * oct.scale_y / 1e6);
+  }
+  const union = originalArea + latestArea - intersection;
+  let latestVolume = null;
+  if (S > 1 && oct.scale_z > 0) {
+    let areaIntegral = 0;
+    for (let i = 1; i < latestSliceAreas.length; i++) {
+      areaIntegral += (latestSliceAreas[i - 1] + latestSliceAreas[i]) / 2;
+    }
+    latestVolume = areaIntegral * oct.scale_z / 1000;
+  }
+  return {
+    available: originalArea > 0,
+    relative_thickness_change_pct: relativeThicknessCount ? relativeThicknessSum / relativeThicknessCount : null,
+    net_area_change_pct: originalArea > 0 ? ((latestArea - originalArea) / originalArea) * 100 : null,
+    latest_region_area_mm2: latestSliceAreas.length ? latestSliceAreas.reduce((a, b) => a + b, 0) / latestSliceAreas.length : null,
+    region_iou: union > 0 ? intersection / union : null,
+    dice_coefficient: originalArea + latestArea > 0 ? 2 * intersection / (originalArea + latestArea) : null,
+    latest_choroid_volume_mm3: latestVolume,
+    edited_bscans: edit.choroidSlices.size,
+    total_bscans: S,
+  };
+}
+
+function updateChoroidComparison() {
+  if (edit.choroidSlices.size > 0 || edit.active) {
+    edit.choroidMetrics = computeChoroidMetrics();
+  } else if (!edit.choroidMetrics) {
+    edit.choroidMetrics = manifest.choroid_metrics || computeChoroidMetrics();
+  }
+  renderChoroidComparison();
+}
+
+function fitBspline(points, sampleCount) {
+  // Natural cubic interpolation. Every returned segment is the cubic
+  // B-spline representation of a spline that passes exactly through each
+  // control point; it does not approximate or offset the user's handles.
+  const knots = points.slice().sort((a, b) => a[0] - b[0]).map((p) => [Number(p[0]), Number(p[1])]);
+  if (knots.length < 2) return knots;
+  const n = knots.length;
+  const h = new Array(n - 1);
+  for (let i = 0; i < n - 1; i++) h[i] = knots[i + 1][0] - knots[i][0];
+
+  const second = new Float64Array(n);
+  if (n > 2) {
+    const diagonal = new Float64Array(n);
+    const right = new Float64Array(n);
+    const lower = new Float64Array(n);
+    for (let i = 1; i < n - 1; i++) {
+      lower[i] = h[i - 1];
+      diagonal[i] = 2 * (h[i - 1] + h[i]);
+      right[i] = 6 * (
+        (knots[i + 1][1] - knots[i][1]) / h[i]
+        - (knots[i][1] - knots[i - 1][1]) / h[i - 1]
+      );
+    }
+    diagonal[0] = 1;
+    diagonal[n - 1] = 1;
+    for (let i = 1; i < n - 1; i++) {
+      const upperPrevious = h[i - 1];
+      const factor = upperPrevious / diagonal[i - 1];
+      diagonal[i] -= factor * lower[i - 1];
+      right[i] -= factor * right[i - 1];
+    }
+    second[n - 2] = diagonal[n - 2] > 1e-12 ? right[n - 2] / diagonal[n - 2] : 0;
+    for (let i = n - 3; i >= 1; i--) {
+      second[i] = diagonal[i] > 1e-12
+        ? (right[i] - h[i] * second[i + 1]) / diagonal[i]
+        : 0;
+    }
+  }
+
+  const evaluate = (x) => {
+    let segment = n - 2;
+    for (let i = 0; i < n - 1; i++) {
+      if (x <= knots[i + 1][0]) { segment = i; break; }
+    }
+    const hi = h[segment];
+    if (!(hi > 0)) return [...knots[segment]];
+    const a = (knots[segment + 1][0] - x) / hi;
+    const b = (x - knots[segment][0]) / hi;
+    const y = (
+      a * knots[segment][1]
+      + b * knots[segment + 1][1]
+      + ((a ** 3 - a) * second[segment] + (b ** 3 - b) * second[segment + 1]) * hi * hi / 6
+    );
+    return [x, y];
+  };
+
+  const xs = Array.from({ length: sampleCount }, (_, i) => (
+    knots[0][0] + (knots[n - 1][0] - knots[0][0]) * i / (sampleCount - 1)
+  ));
+  for (const point of knots) xs.push(point[0]);
+  xs.sort((a, b) => a - b);
+  return xs.filter((x, index) => index === 0 || Math.abs(x - xs[index - 1]) > 1e-9).map(evaluate);
 }
 
 function drawCurveHandles(ctx, pane, layerKey) {
@@ -1751,6 +2017,43 @@ function handleOctEditPointer(type, event, ix, iy, sx, sy) {
 
   const layerKey = edit.target;
   const pts = getCurveControlPoints(layerKey, state.slice);
+  if (type === 'dblclick') {
+    const onHandle = pts.some(([px, py]) => {
+      const [hx, hy] = octPane.toScreen(px + 0.5, py + 0.5);
+      return Math.hypot(hx - sx, hy - sy) < 9;
+    });
+    if (onHandle) return true;
+    snapshotForUndo();
+    pts.push([Math.round(x), Math.round(y)]);
+    pts.sort((a, b) => a[0] - b[0]);
+    applyCurveControlPoints(layerKey, state.slice);
+    edit.dirty = true;
+    setEditStatus(`Added ${layerKey} control point`);
+    updateEditUi();
+    redraw(1);
+    return true;
+  }
+  if (type === 'contextmenu') {
+    if (pts.length <= 4) {
+      setEditStatus('A boundary needs at least four control points', true);
+      return true;
+    }
+    let best = -1, bestDist = 14;
+    for (let i = 0; i < pts.length; i++) {
+      const [px, py] = octPane.toScreen(pts[i][0] + 0.5, pts[i][1] + 0.5);
+      const d = Math.hypot(px - sx, py - sy);
+      if (d < bestDist) { bestDist = d; best = i; }
+    }
+    if (best < 0) return false;
+    snapshotForUndo();
+    pts.splice(best, 1);
+    applyCurveControlPoints(layerKey, state.slice);
+    edit.dirty = true;
+    setEditStatus(`Removed ${layerKey} control point`);
+    updateEditUi();
+    redraw(1);
+    return true;
+  }
   if (type === 'down') {
     let best = -1, bestDist = 18;
     for (let i = 0; i < pts.length; i++) {
@@ -1758,16 +2061,8 @@ function handleOctEditPointer(type, event, ix, iy, sx, sy) {
       const d = Math.hypot(px - sx, py - sy);
       if (d < bestDist) { bestDist = d; best = i; }
     }
+    if (best < 0) return true;
     snapshotForUndo();
-    if (best < 0) {
-      // Snap nearest control point horizontally to clicked position
-      let nearest = 0, minDx = Infinity;
-      for (let i = 0; i < pts.length; i++) {
-        const dx = Math.abs(pts[i][0] - x);
-        if (dx < minDx) { minDx = dx; nearest = i; }
-      }
-      best = nearest;
-    }
     edit.curveDrag = { layerKey, index: best };
     pts[best][1] = y;
     applyCurveControlPoints(layerKey, state.slice);
@@ -1778,7 +2073,7 @@ function handleOctEditPointer(type, event, ix, iy, sx, sy) {
     const idx = edit.curveDrag.index;
     const minX = idx > 0 ? pts[idx - 1][0] + 2 : 0;
     const maxX = idx < pts.length - 1 ? pts[idx + 1][0] - 2 : N - 1;
-    pts[idx][0] = clamp(x, minX, maxX);
+    pts[idx][0] = clamp(Math.round(x), minX, maxX);
     pts[idx][1] = y;
     applyCurveControlPoints(layerKey, state.slice);
     redraw(1);
@@ -1823,6 +2118,9 @@ async function saveAndRecompute() {
     corr.slo_avod_png = grayArrayToPngDataUrl(edit.sloAvod, slo.width, slo.height);
   }
   if (edit.choroidSlices.size > 0) {
+    if (edit.choroidBaseline) corr.choroid_baseline = edit.choroidBaseline;
+    corr.choroid_scale = [oct.scale_x, oct.scale_y, oct.scale_z];
+    corr.choroid_total_bscans = S;
     corr.choroid_boundaries = {};
     for (const sIdx of edit.choroidSlices) {
       const entry = {};
@@ -1847,6 +2145,9 @@ async function saveAndRecompute() {
     if (!data || !data.ok) {
       throw new Error((data && data.error) || 'Recompute failed');
     }
+    manifest.choroid_metrics = data.choroid_metrics || computeChoroidMetrics();
+    edit.choroidMetrics = manifest.choroid_metrics;
+    renderChoroidComparison();
     edit.dirty = false;
     setEditStatus('Recomputed! Refreshing…');
     if (embedded) {
@@ -2020,6 +2321,7 @@ async function boot() {
     }
     for (const entry of payload.maps) mapData[entry.key] = await unpack16(entry.data, entry.size, entry.size);
     defineLayers();
+    await initializeChoroidEditing();
 
     const octHost = h('section', { class: 'pane' }, h('span', { class: 'tag', text: 'OCT' }), slo ? expandButton('oct') : null);
     const cleanHost = h('section', { class: 'pane' }, h('span', { class: 'tag', text: 'Clean' }));

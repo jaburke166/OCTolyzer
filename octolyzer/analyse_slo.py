@@ -8,7 +8,7 @@ import scipy
 import copy
 from PIL import Image, ImageOps
 from pathlib import WindowsPath, PosixPath
-from octolyzer import utils
+from octolyzer import issues, utils
 from octolyzer.measure.slo import feature_measurement, get_vessel_coords
 from octolyzer.segment.sloseg import slo_inference, avo_inference, fov_inference
 
@@ -127,7 +127,7 @@ def analyse(path,
         slo = path.copy()
         path = save_path
     else:
-        msg = "Unknown filetype, must be either string/filepath/numpy array."
+        msg = issues.report("LOAD-E006")
         logging_list.append(msg)
         if verbose:
             print(msg)
@@ -168,13 +168,13 @@ def analyse(path,
     # Error handle scale
     if scale is not None:
         if not isinstance(scale, (float, int)):
-            msg = f"Pixel lengthscale {scale} should be a float or integer. Ignoring scale and measuring in pixels."
+            msg = issues.report("SLO-W205", scale=scale, reason="it must be a number")
             logging_list.append(msg)
             if verbose:
                 print(msg)
             scale = None
-        if (scale > 20) or (scale < 3):
-            msg = f"Pixel lengthscale {scale} should be in [3,20] microns-per-pixel. Is your scale in mm-per-pixel?. Ignoring scale and measuring in pixels."
+        elif (scale > 20) or (scale < 3):
+            msg = issues.report("SLO-W205", scale=scale, reason="expected 3-20 microns per pixel; is it in mm per pixel?")
             logging_list.append(msg)
             if verbose:
                 print(msg)
@@ -262,7 +262,7 @@ def analyse(path,
             print(msg)
         slo_avimout, od_centre = avo_model.predict_img(slo, location=location)#, slo_vbinmap)
         if od_centre is None:
-            msg = 'WARNING: Optic disc not detected. Please check image.'
+            msg = issues.report("SLO-W201")
             logging_list.append(msg)
             if verbose:
                 print(msg)
@@ -312,28 +312,22 @@ def analyse(path,
             ratio = 0.05
             if od_centre[0] < (0.5-ratio)*img_shape[1]:
                 eye = "Left"
-                msg = f"    The optic disc is nearer the left of the image, and so the SLO image is assumed to be the {eye} eye. Please check."
+                msg = issues.report("SLO-W203", eye=eye, reason="fovea not found; optic disc is on the left of the image")
             elif od_centre[0] > (0.5+ratio)*img_shape[1]:
                 eye = "Right"
-                msg = f"    The optic disc is nearer the right of the image, and so the SLO image is assumed to be the {eye} eye. Please check."
+                msg = issues.report("SLO-W203", eye=eye, reason="fovea not found; optic disc is on the right of the image")
             elif (0.5-ratio)*img_shape[1] < od_centre[0] < (0.5+ratio)*img_shape[1]:
-                msg = "    The optic disc is near the centre of the image, "
-                if fovea.sum() == 0 and od_centre[0] < 0.5*img_shape[1]:
-                    eye = "Left"
-                    msg += f" and no fovea is detected. The SLO image is assumed as the {eye} eye. Please check."
-                elif fovea.sum() == 0 and od_centre[0] > 0.5*img_shape[1]:
-                    eye = "Right"
-                    msg += f" and no fovea is detected. The SLO image is assumed as the {eye} eye. Please check."   
+                eye = "Left" if od_centre[0] < 0.5*img_shape[1] else "Right"
+                msg = issues.report("SLO-W203", eye=eye, reason="fovea not found; optic disc is near the image centre")
         
         # If all else fails, we check where the largest amount of vasculature is - i.e. should be around the disc which is
         # typically off-centre which tells us which eye it might be. Last chance saloon.
         elif od_centre is None:
-            msg = '    Detecting eye based on which half of image has highest proportion of vessel pixels.'
             if slo_vbinmap[:, :N//2].sum() >= slo_vbinmap[:, N//2:].sum():
                 eye = 'Left'
             else:
                 eye = 'Right'
-            msg += f" Thus, the SLO image is assumed as the {eye} eye. Please check."
+            msg = issues.report("SLO-W203", eye=eye, reason="optic disc not found; based on where most vessels are")
         logging_list.append(msg)
         if verbose:
             print(msg)   
@@ -352,7 +346,7 @@ def analyse(path,
     if fovea.sum() == 0:
         # alert user that fovea is missing
         fovea_missing = True
-        msg = "Fovea was not detected. Please double-check image."
+        msg = issues.report("SLO-W202")
         logging_list.append(msg)
         if verbose:
             print(msg)  
@@ -481,13 +475,11 @@ def analyse(path,
         # Outputting warning to user if AVR exceeds 1
         warning_zones = all_grids[avrs > 1]
         if warning_zones.shape[0] > 0:
-            if location == "Macula":
-                msg = f"WARNING: AVR value exceeds 1, please check artery-vein segmentation."
-            elif location == "Optic disc":
-                msg = f"WARNING: AVR value exceeds 1 for zones "
-                for z in warning_zones[:-1]:
-                    msg += f"{z}, "
-                msg += f"and {warning_zones[-1]}. Please check artery-vein segmentation."
+            zones = ""
+            if location == "Optic disc":
+                names = [str(z) for z in warning_zones]
+                zones = " in zone " + names[0] if len(names) == 1 else " in zones " + ", ".join(names[:-1]) + " and " + names[-1]
+            msg = issues.report("SLO-W204", zones=zones)
             if verbose:
                 print(msg)
             logging_list.append(msg)

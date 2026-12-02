@@ -35,6 +35,7 @@ See below for a visual description of OCTolyzer's analysis pipeline.
         - [SLO](#slo)
     - [Execution Time](#execution-time)
 - [Reviewing segmentations](#reviewing-segmentations)
+- [Re-running a batch](#re-running-a-batch)
 - [Fixing segmentation errors](#fixing-segmentation-errors)
 - [Debugging](#debugging)
     - [Interactive debugging](#interactive-debugging)
@@ -284,7 +285,7 @@ We have recently updated the SLO feature measurement pipeline which is a signifi
 
 ## Reviewing segmentations
 
-Segmentations should be checked by eye before the measurements are used. With `save_review_html` set to `1` in `config.txt` (the default), OCTolyzer writes one self-contained HTML file per `.vol` file into `output_directory/review/`, and a review page, `output_directory/review.html`. Nothing needs to be installed and no internet connection is used: the files open in any current web browser.
+Segmentations should be checked by eye before the measurements are used. OCTolyzer always writes one self-contained HTML file per `.vol` file into `output_directory/review/`, and a review page, `output_directory/review.html`. Nothing needs to be installed and no internet connection is used: the files open in any current web browser.
 
 Open `review.html` (or select **Review segmentations** in the desktop GUI), choose the output folder, and step through the scans:
 
@@ -295,6 +296,7 @@ Open `review.html` (or select **Review segmentations** in the desktop GUI), choo
 - Hovering over a B-scan shows layer thicknesses at that A-scan and its position on the SLO, alongside the thickness profile, measurements, metadata and processing log.
 - Scans are flagged automatically when something looks suspicious (missing fovea, boundaries which cross, have gaps or jump abruptly, a B-scan whose thickness differs from its neighbours, choroid reaching the image edge, low image quality, pipeline warnings). Flags only prioritise what to look at; they never change a measurement. The list can be sorted with the most flagged scans first.
 - Each scan is graded Pass / Borderline / Fail (keys `P`, `B`, `F`), optionally marking which structure is the problem and adding a note. Press `?` for all keyboard shortcuts.
+- If analysis fails after the `.vol` has been read, the review page still shows the OCT volume and SLO, plus every Heidelberg or saved segmentation that was available. Click **Edit** in served review mode to add the missing editable structures and recompute the scan instead of being limited to an error-only page.
 
 Verdicts are saved, with the reviewer's initials and a timestamp, to `output_directory/qc_review.csv` (one row per file and reviewer, with a `Filename` column matching `analysis_output.xlsx`). Chrome and Edge save this file automatically as you go; Firefox and Safari cannot write to the folder, so use the download button when finished.
 
@@ -308,17 +310,33 @@ This reads the location of the `.vol` files from `configuration_used.txt` in the
 
 **Note**: Review files contain the scan images and acquisition date, so treat them as you would the rest of the output folder. Choroid vessel and SLO segmentation layers are only available when `save_individual_segmentations` was `1` during analysis.
 
+## Re-running a batch
+
+To change which scans are in a batch, just edit the input folder and run OCTolyzer again on the same output folder:
+
+- New `.vol` files are analysed; files analysed before are not re-analysed, their saved results are reused.
+- Results of scans no longer in the input folder are removed before the run starts: their result folder, their images in `oct_segmentations/` and `slo_segmentations/`, and their review file. `analysis_output.xlsx`, `issues.json` and the review page then only list the scans in the input folder. The log lists what was removed ([OUT-I510]).
+- Manual annotations (`.nii.gz`) of removed scans are not deleted: they are moved to `output_directory/removed_annotations/<scan>/` ([OUT-I511]) and moved back automatically if the scan is added to the input folder again ([OUT-I512]).
+- Folders in the output folder that OCTolyzer did not create, and any folder containing `.vol` files, are never touched.
+
+Set `clean_output: 0` in `config.txt` (or switch off "Remove results of removed scans" in the GUI) to keep everything.
+
 ---
 
 ## Fixing segmentation errors
 
-We do not have any automatic functionality within OCTolyzer to correct any layer segmentation errors. Thus, we rely on the user to identify any visible problems with vessel classification.
+OCTolyzer includes an integrated **Review & Edit** studio directly inside the interactive browser viewer — no external software (such as ITK-Snap) or NIfTI files are required:
 
-However, we do provide functionality to manually correct en face retinal vessel segmentations and foveola centralis on the SLO via ITK-Snap. There are instructions on using ITK-Snap for manual annotations in `instructions/SLO_manual_annotations` which describe how to setup ITK-Snap and use it to correct the binary vessel mask, and/or the artery-vein-optic disc segmentation mask, and/or the fovea segmentation mask. 
+1. Click **Review segmentations** in the OCTolyzer desktop GUI (or run `python -m octolyzer.review --serve path/to/output_directory`).
+2. Open any scan and click **Edit** in the top bar.
+3. Choose the structure to correct:
+   - **SLO Fovea / OCT Fovea:** click or drag directly on the image to place the fovea.
+   - **SLO Artery / Vein / Optic Disc:** paint or erase with an adjustable brush, use **Relabel→A** / **Relabel→V** to reclassify vessels without spilling onto the background, or drag an **Optic Disc ellipse**.
+   - **SLO Vessels:** paint or erase binary vessels, or click **Sync from AV** to match the artery/vein mask.
+   - **Choroid Upper / Choroid Lower:** drag control points along the choroid boundary curve on the current B-scan.
+4. Click **Save & Recompute**. OCTolyzer saves your edits under `output_directory/<scan>/corrections/` (`corrections.json` and lossless PNG masks), recomputes only that scan's measurements without reloading deep-learning models, updates `analysis_output.xlsx`, and refreshes the viewer immediately.
 
-Additonally, we also provide functionality to manually correct the foveola centralis on OCT B-scans for single-line, macular B-scans (currently not supported for Ppole scans and irrelevant for peripapillary scans). The procedure for this follows the exact same as manually correcting the foveola centralis on SLO images.
-
-Once the corrected segmentations are saved out as `.nii.gz` files in the same folder with the original `.png` segmentation mask(s), the pipeline can be run again and OCTolyzer should automatically identify these additional manual annotations and re-compute the features!
+Legacy ITK-Snap `.nii.gz` annotations saved in the per-scan output folder remain supported for backward compatibility.
 
 ---
 
@@ -328,7 +346,9 @@ If you have any issues with running this toolkit on your own device, please cont
 
 This project and analysis toolkit is an evolving toolkit, so we are expecting unexpected errors to crop up on use-cases which the developers have not foreseen. We hope this pipeline will continue to be adapted to the needs of the end-user, so we welcome any and all feedback!
 
-At the moment, setting `robust_run` to `1` will ensure that batch-processing does not fail if an unexpected error is caught. In fact, if an exception is found, details on the error in terms of it's type and full traceback are saved out in the process log (as well as printed out on the terminal/IDE) so the end-user may interrogate the codebase further and understand the source of the error.
+At the moment, setting `robust_run` to `1` will ensure that batch-processing does not fail if an unexpected error is caught.
+
+Every warning and error OCTolyzer reports has a code, such as `[SLO-W202] SLO: Fovea not found` or `[MAP-W401] B-scan 34: RNFL segmentation missing`, with a short note on what to do. All codes are listed in [instructions/error_codes.md](instructions/error_codes.md) (generated from `octolyzer/issues.py` with `python -m octolyzer.issues --markdown instructions/error_codes.md`). A run summary is printed at the end of each batch, and every issue is saved to the `issues` sheet of `analysis_output.xlsx` and to `issues.json` in the output folder. When an unexpected exception is caught, its full traceback is written to `<file>_debug.log` in the file's output folder (and `octolyzer_debug.log` in the output folder) so the end-user may interrogate the codebase further and understand the source of the error.
 
 ### Interactive debugging
 
@@ -399,6 +419,7 @@ If you wish to use this toolkit please consider citing our work using the follow
 
 * Interactive review of segmentations in a web browser. Each analysed file gets a self-contained HTML file in `output_directory/review/` where every segmentation is a toggleable layer, and `output_directory/review.html` steps through all scans and records a quality-control verdict per scan in `qc_review.csv`. See [Reviewing segmentations](#reviewing-segmentations).
   - New option `save_review_html` in `config.txt` (on by default; older configuration files remain valid).
+  - New option `clean_output` in `config.txt` (on by default): results of scans removed from the input folder are deleted before each run, manual annotations are kept in `removed_annotations`. See [Re-running a batch](#re-running-a-batch).
   - `python -m octolyzer.review <output_directory>` builds the review files for previously analysed folders without re-running the models.
   - The existing overview images in `oct_segmentations/` and `slo_segmentations/` are unchanged.
 

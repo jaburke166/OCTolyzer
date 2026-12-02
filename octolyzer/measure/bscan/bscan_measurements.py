@@ -1,5 +1,5 @@
 import numpy as np
-from octolyzer import utils
+from octolyzer import issues, utils
 from octolyzer.measure.bscan import utils as bscan_utils
 
 def compute_measurement(reg_mask, 
@@ -159,10 +159,7 @@ def compute_measurement(reg_mask,
     # Catch if this completely fails, then resort to segmentation failure (either due to fovea/layer detection)
     if (None, np.nan) in curve_indexes or (np.nan, None) in curve_indexes or (None, None) in  curve_indexes:
 
-        msg = f"""        Segmentation failure for {macula_rum} micron ROI. 
-        Please check fovea detection or segmentation. 
-        Perhaps reducing the region of interest might prevent this from happening.
-        Returning -1s."""
+        msg = issues.report("OCT-W320", roi=2*macula_rum)
         logging_list.append(msg)
         if verbose:
             print(msg)
@@ -196,9 +193,7 @@ def compute_measurement(reg_mask,
         
         # Logging to user about consequence of forcing measurement if segmentation isn#t long enough
         if st_flag + en_flag > 0 and not force_measurement:
-            msg = f"""        Segmentation not long enough for {macula_rum} microns.
-        Extend segmentation or reduce region of interest to prevent this from happening.
-        Returning -1s."""
+            msg = issues.report("OCT-W320", roi=2*macula_rum)
             logging_list.append(msg)
             if verbose:
                 print(msg)
@@ -213,16 +208,12 @@ def compute_measurement(reg_mask,
                 return measurements, logging_list
 
         elif force_measurement and st_flag==1:
-            msg = f"""        Segmentation not segmented long enough for {macula_rum} microns.
-        Reducing left-endpoint reference point by {-st_diff} pixels.
-        Extend segmentation or reduce region of interest to prevent under-measurement."""
+            msg = issues.report("OCT-W323", roi=2*macula_rum, side="left", pixels=int(-st_diff))
             logging_list.append(msg)
             if verbose:
                 print(msg)
         elif force_measurement and en_flag==1:
-            msg = f"""        Segmentation not long enough for {macula_rum} microns.
-        Reducing right-endpoint reference point by {en_diff} pixels.
-        Extend segmentation or reduce region of interest to prevent under-measurement."""
+            msg = issues.report("OCT-W323", roi=2*macula_rum, side="right", pixels=int(en_diff))
             logging_list.append(msg)
             if verbose:
                 print(msg)
@@ -266,9 +257,7 @@ def compute_measurement(reg_mask,
     # Compute choroid area                               
     area_bnds_arr = np.swapaxes(boundary_pts[[0,-1], N_avgs//2], 0, 1).reshape(-1,2)
     if np.any(np.isnan(area_bnds_arr)):
-        msg = f"""        Segmentation not long enough for {macula_rum} microns.
-        Extend segmentation or reduce region of interest to prevent under-measurement.
-        Returning -1s."""
+        msg = issues.report("OCT-W320", roi=2*macula_rum)
         logging_list.append(msg)
         if verbose:
             print(msg)

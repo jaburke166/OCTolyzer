@@ -73,14 +73,42 @@ def build_all(output_directory, analysis_directory=None, force=False, verbose=Tr
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m octolyzer.review",
-        description="Build interactive review files for an analysed OCTolyzer output folder.")
+        description="Build or serve interactive review and editing files for an OCTolyzer output folder.")
     parser.add_argument("output_directory", type=Path, help="OCTolyzer output folder (contains analysis_output.xlsx).")
     parser.add_argument("--input", type=Path, default=None, dest="analysis_directory",
                         help="Folder with the original .vol files. Defaults to the one recorded in configuration_used.txt.")
     parser.add_argument("--force", action="store_true", help="Rebuild review files that already exist.")
+    parser.add_argument("--serve", action="store_true",
+                        help="Start a local review & edit server and open it in the web browser.")
+    parser.add_argument("--port", type=int, default=0,
+                        help="Port for --serve (0 picks an available port automatically).")
+    parser.add_argument("--no-browser", action="store_true",
+                        help="With --serve, print the URL without opening a browser tab.")
     arguments = parser.parse_args(argv)
     if not arguments.output_directory.is_dir():
         parser.error(f"Output folder does not exist: {arguments.output_directory}")
+    if arguments.serve:
+        import time
+        import webbrowser
+        from octolyzer.review.server import ReviewServer
+
+        server = ReviewServer(
+            arguments.output_directory,
+            analysis_directory=arguments.analysis_directory,
+            port=arguments.port,
+        )
+        url = server.start()
+        print(f"OCTolyzer Review & Edit server running at {url} (Ctrl+C to stop)")
+        if not arguments.no_browser:
+            webbrowser.open(url)
+        try:
+            while server.running:
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            print("\nStopping review server.")
+        finally:
+            server.stop()
+        return 0
     try:
         build_all(arguments.output_directory, arguments.analysis_directory, force=arguments.force)
     except FileNotFoundError as error:

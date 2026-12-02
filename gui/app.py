@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import time
 from enum import Enum
 from pathlib import Path
 
@@ -18,7 +19,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
-    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSplitter,
@@ -36,6 +36,14 @@ from gui.environment import (
     load_cached_probe,
     probe_environment,
     save_probe_cache,
+)
+from gui.issue_log import (
+    ISSUES_FILENAME,
+    IssueLogView,
+    IssueSummaryDialog,
+    SeverityFilterBar,
+    run_summary,
+    summary_message,
 )
 from gui.launcher import ensure_os_launcher
 from gui.runner import ProcessRunner
@@ -326,6 +334,19 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
     width: 0;
     background: transparent;
 }
+QToolButton#filterButton {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 3px;
+}
+QToolButton#filterButton:checked {
+    background: #2b4a50;
+    border-color: #4f747a;
+}
+QToolButton#filterButton:!checked {
+    background: transparent;
+}
 QPlainTextEdit {
     background: #0b1c20;
     border: none;
@@ -411,13 +432,17 @@ class MainWindow(QMainWindow):
         self.probing_executable: Path | None = None
         self._run_after_environment_check = False
         self.run_directory: tempfile.TemporaryDirectory[str] | None = None
+        self.review_server = None
         configured_workspace = os.environ.get("OCTOLYZER_WORKSPACE")
         workspace_root = Path(configured_workspace).expanduser() if configured_workspace else Path.cwd()
         self.workspace_roots = [runtime_root, workspace_root]
         self._user_selected_environment = False
+        self._run_started_at = 0.0
+        self.issue_dialog: IssueSummaryDialog | None = None
         self.runner = ProcessRunner(self)
         self._build_ui()
         self._restore_settings()
+        self.issues_button.setEnabled(self._issues_file() is not None)
         QApplication.instance().aboutToQuit.connect(self._wait_for_workers)
         self.refresh_environments()
 
@@ -539,13 +564,19 @@ class MainWindow(QMainWindow):
         self.export_log_button.setToolTip("Save the processing log to a text file")
         for button in (self.clear_log_button, self.copy_log_button, self.export_log_button):
             button.setObjectName("secondaryButton")
+        self.log_view = IssueLogView()
+        self.log_view.setPlaceholderText("Analysis output will appear here.")
+        self.log_filter_bar = SeverityFilterBar(self.log_view)
+        self.issues_button = QPushButton()
+        self.issues_button.setObjectName("secondaryButton")
+        self.issues_button.setToolTip("Show the warnings and errors of the last analysis")
+        self.issues_button.setEnabled(False)
+        log_header.addWidget(self.log_filter_bar)
+        log_header.addWidget(self.issues_button)
         log_header.addWidget(self.clear_log_button)
         log_header.addWidget(self.copy_log_button)
         log_header.addWidget(self.export_log_button)
         log_layout.addLayout(log_header)
-        self.log_view = QPlainTextEdit()
-        self.log_view.setReadOnly(True)
-        self.log_view.setPlaceholderText("Analysis output will appear here.")
         log_layout.addWidget(self.log_view)
 
         self.run_button = QPushButton("Run analysis")
@@ -608,6 +639,7 @@ class MainWindow(QMainWindow):
         self.clear_log_button.clicked.connect(self.log_view.clear)
         self.copy_log_button.clicked.connect(self.log_view.copy)
         self.export_log_button.clicked.connect(self.export_log)
+        self.issues_button.clicked.connect(self.show_issue_summary)
         self.runner.output_received.connect(self._append_log)
         self.runner.state_changed.connect(self._runner_state_changed)
         self.runner.completed.connect(self._analysis_completed)
@@ -627,6 +659,7 @@ class MainWindow(QMainWindow):
             (self.clear_log_button, "Clear the processing log"),
             (self.copy_log_button, "Copy the processing log"),
             (self.export_log_button, "Export the processing log"),
+            (self.issues_button, "Show analysis warnings and errors"),
         ):
             button.setAccessibleName(accessible_name)
         self._set_standard_icon(self.browse_button, QStyle.StandardPixmap.SP_DirOpenIcon)
@@ -636,6 +669,7 @@ class MainWindow(QMainWindow):
         self._set_standard_icon(self.stop_button, QStyle.StandardPixmap.SP_MediaStop)
         self._set_standard_icon(self.open_output_button, QStyle.StandardPixmap.SP_DirOpenIcon)
         self._set_standard_icon(self.clear_log_button, QStyle.StandardPixmap.SP_DialogResetButton)
+        self._set_standard_icon(self.issues_button, QStyle.StandardPixmap.SP_MessageBoxWarning)
         try:
             self._config_valid = self.config_editor.get_config().analysis_directory != ""
         except ConfigError:
@@ -715,7 +749,7 @@ class MainWindow(QMainWindow):
         if not destination:
             return
         try:
-            Path(destination).write_text(self.log_view.toPlainText(), encoding="utf-8")
+            Path(destination).write_text(self.log_view.full_text(), encoding="utf-8")
         except OSError as error:
             QMessageBox.warning(self, "Unable to export log", str(error))
             return
@@ -741,11 +775,28 @@ class MainWindow(QMainWindow):
         button.setIcon(self.style().standardIcon(icon))
 
     def _append_log(self, text: str) -> None:
-        scrollbar = self.log_view.verticalScrollBar()
-        at_bottom = scrollbar.value() >= scrollbar.maximum() - 2
-        self.log_view.insertPlainText(text)
-        if at_bottom:
-            scrollbar.setValue(scrollbar.maximum())
+        self.log_view.append_output(text)
+
+    def _issues_file(self) -> Path | None:
+        output_directory = str(self.config_editor.values().get("output_directory", "")).strip()
+        if not output_directory:
+            return None
+        path = Path(output_directory).expanduser() / ISSUES_FILENAME
+        return path if path.is_file() else None
+
+    def _current_run_issues(self) -> dict:
+        """Issue counts written by the analysis that just finished (not an older run)."""
+        path = self._issues_file()
+        if path is None or path.stat().st_mtime < self._run_started_at:
+            return {}
+        return run_summary(path.parent)
+
+    def show_issue_summary(self) -> None:
+        path = self._issues_file()
+        if path is None:
+            return
+        self.issue_dialog = IssueSummaryDialog(path.parent, self.runtime_root, self)
+        self.issue_dialog.show()
 
     def _restore_settings(self) -> None:
         geometry = self.settings.value("window_geometry")
@@ -1045,6 +1096,9 @@ class MainWindow(QMainWindow):
         self.settings.setValue("last_output_directory", config.output_directory)
         self.log_view.clear()
         self._output_directory_available = False
+        self._run_started_at = time.time() - 1
+        self.issues_button.setEnabled(False)
+        self.issues_button.setText("")
         self._set_ui_state(UiState.RUNNING, f"Running analysis with {candidate.executable}.")
 
     def stop_analysis(self) -> None:
@@ -1062,23 +1116,49 @@ class MainWindow(QMainWindow):
             self.run_directory.cleanup()
             self.run_directory = None
         self._output_directory_available = bool(output_directory and Path(str(output_directory)).is_dir())
+        self.log_view.flush()
+        counts = self._current_run_issues()
+        issues_text = summary_message(counts)
+        flagged = bool(counts.get("failed") or counts.get("warnings"))
+        self.issues_button.setEnabled(bool(counts))
+        self.issues_button.setText(
+            str(counts.get("failed", 0) + counts.get("warnings", 0)) if flagged else ""
+        )
         if was_stopped:
             self._set_ui_state(UiState.COMPLETED, "Analysis stopped by the user.")
         elif exit_code == 0:
             self._set_ui_state(UiState.COMPLETED, "Analysis completed successfully.")
+            if issues_text:
+                activity = f"Analysis completed. {issues_text}"
+                if flagged:
+                    activity += " Use the warning button above the log to see the details."
+                self.activity_label.setText(activity)
         else:
-            self._set_ui_state(UiState.FAILED, f"Analysis failed with exit code {exit_code}. See the log above.")
+            self._set_ui_state(UiState.FAILED, f"Analysis failed with exit code {exit_code}. See the highlighted errors in the log.")
         self.statusBar().showMessage(
-            "Analysis stopped" if was_stopped else "Analysis completed successfully" if exit_code == 0 else "Analysis failed",
-            5000,
+            "Analysis stopped" if was_stopped
+            else f"Analysis completed. {issues_text}".strip() if exit_code == 0
+            else "Analysis failed",
+            8000,
         )
+        if flagged and not was_stopped and exit_code == 0:
+            self.show_issue_summary()
 
     def _runner_failed(self, message: str) -> None:
         self._set_ui_state(UiState.FAILED, f"Unable to run analysis: {message}")
         self.log_view.appendPlainText(f"\nERROR: {message}\n")
         self.statusBar().showMessage("Unable to start analysis", 5000)
 
+    def _stop_review_server(self) -> None:
+        if self.review_server is not None:
+            try:
+                self.review_server.stop()
+            except Exception:
+                pass
+            self.review_server = None
+
     def _wait_for_workers(self) -> None:
+        self._stop_review_server()
         for thread in (self.discovery_thread, self.probe_thread):
             if thread is not None and thread.isRunning():
                 thread.quit()
@@ -1102,6 +1182,25 @@ class MainWindow(QMainWindow):
         if hub is None:
             self.statusBar().showMessage("No review files found in the output folder", 4000)
             return
+        output_dir = hub.parent.resolve()
+        analysis_dir_text = str(self.config_editor.values().get("analysis_directory", "")).strip()
+        analysis_dir = Path(analysis_dir_text).expanduser() if analysis_dir_text else None
+        try:
+            from octolyzer.review.server import ReviewServer
+
+            if self.review_server is not None and (
+                not self.review_server.running or self.review_server.output_dir != output_dir
+            ):
+                self._stop_review_server()
+            if self.review_server is None:
+                self.review_server = ReviewServer(output_dir, analysis_directory=analysis_dir)
+                self.review_server.start()
+            url = self.review_server.url
+            QDesktopServices.openUrl(QUrl(url))
+            self.statusBar().showMessage(f"Opened Review & Edit studio at {url}", 4000)
+            return
+        except Exception:
+            self._stop_review_server()
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(hub)))
         self.statusBar().showMessage(f"Opened {hub} in the web browser", 3000)
 

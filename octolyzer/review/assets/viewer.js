@@ -4,6 +4,7 @@
 const manifest = JSON.parse(document.getElementById('octolyzer-manifest').textContent);
 const payload = JSON.parse(document.getElementById('octolyzer-payload').textContent);
 const embedded = window.parent !== window;
+const SERVER = window.__OCTOLYZER_SERVER__ || null;
 const app = document.getElementById('app');
 
 const STRUCTURES = [
@@ -153,6 +154,7 @@ class Pane {
     host.append(this.base, this.over);
     this.source = null;
     this.onOverlay = null; this.onHover = null; this.onClick = null; this.onScroll = null;
+    this.onEditPointer = null;
     this.peers = [];
     this.cw = 1; this.ch = 1;
     this.bind();
@@ -160,14 +162,30 @@ class Pane {
   }
   bind() {
     let drag = null;
+    let editingPointer = false;
     this.host.addEventListener('pointerdown', (event) => {
-      if (event.button !== 0) return;
+      const rect = this.host.getBoundingClientRect();
+      const sx = event.clientX - rect.left, sy = event.clientY - rect.top;
+      if (event.button === 0 && !event.altKey && this.onEditPointer) {
+        const [ix, iy] = this.toImage(sx, sy);
+        if (this.onEditPointer('down', event, ix, iy, sx, sy)) {
+          editingPointer = true;
+          this.host.setPointerCapture(event.pointerId);
+          return;
+        }
+      }
+      if (event.button !== 0 && event.button !== 1) return;
       drag = { x: event.clientX, y: event.clientY, moved: false };
       this.host.setPointerCapture(event.pointerId);
     });
     this.host.addEventListener('pointermove', (event) => {
       const rect = this.host.getBoundingClientRect();
       const sx = event.clientX - rect.left, sy = event.clientY - rect.top;
+      if (editingPointer && this.onEditPointer) {
+        const [ix, iy] = this.toImage(sx, sy);
+        this.onEditPointer('move', event, ix, iy, sx, sy);
+        return;
+      }
       if (drag) {
         const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
         if (drag.moved || Math.hypot(dx, dy) > 3) {
@@ -182,6 +200,14 @@ class Pane {
       if (this.onHover) this.onHover(...this.toImage(sx, sy), sx, sy);
     });
     this.host.addEventListener('pointerup', (event) => {
+      if (editingPointer && this.onEditPointer) {
+        editingPointer = false;
+        const rect = this.host.getBoundingClientRect();
+        const sx = event.clientX - rect.left, sy = event.clientY - rect.top;
+        const [ix, iy] = this.toImage(sx, sy);
+        this.onEditPointer('up', event, ix, iy, sx, sy);
+        return;
+      }
       const moved = drag && drag.moved;
       drag = null;
       this.host.classList.remove('dragging');
@@ -468,7 +494,12 @@ function drawOct(ctx, pane) {
     }
     ctx.lineWidth = prefs.lineWidth;
     for (const item of oct.layers) if (visible(item.key)) drawTrace(ctx, pane, item.key, first, last);
-    if (visible('oct_fovea') && fovea) strokeMarker(ctx, ...pane.toScreen(fovea[0] + 0.5, fovea[1] + 0.5), color('oct_fovea'));
+    if (fovea && (visible('oct_fovea') || (edit.active && edit.octFoveaEdited))) {
+      strokeMarker(ctx, ...pane.toScreen(fovea[0] + 0.5, fovea[1] + 0.5), color('oct_fovea'));
+    }
+    if (edit.active && (edit.target === 'CHORupper' || edit.target === 'CHORlower')) {
+      drawCurveHandles(ctx, pane, edit.target);
+    }
     ctx.restore();
   }
   const cursor = octCursorX();
@@ -639,7 +670,22 @@ function drawSlo(ctx, pane) {
     if (visible('disc') && slo.optic_disc) {
       strokeMarker(ctx, ...pane.toScreen(slo.optic_disc.cx + 0.5, slo.optic_disc.cy + 0.5), color('disc'), 4);
     }
-    if (visible('slo_fovea')) strokeMarker(ctx, ...pane.toScreen(slo.fovea[0] + 0.5, slo.fovea[1] + 0.5), color('slo_fovea'));
+    if (slo.fovea && (visible('slo_fovea') || (edit.active && edit.sloFoveaEdited))) {
+      strokeMarker(ctx, ...pane.toScreen(slo.fovea[0] + 0.5, slo.fovea[1] + 0.5), color('slo_fovea'));
+    }
+    if (edit.active && edit.discDrag) {
+      const { x0, y0, x1, y1 } = edit.discDrag;
+      const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+      const rx = Math.abs(x1 - x0) / 2, ry = Math.abs(y1 - y0) / 2;
+      const [scx, scy] = pane.toScreen(cx + 0.5, cy + 0.5);
+      ctx.strokeStyle = color('disc');
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.ellipse(scx, scy, rx * pane.view.s, ry * pane.view.s, 0, 0, 2 * Math.PI);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
     ctx.restore();
   }
   const cursor = octCursorX();
@@ -990,6 +1036,10 @@ function buildRail() {
   }
   ui.readout = h('div', { class: 'kv' });
   sections.push(section('readout', 'Thickness at cursor', ui.readout));
+  const issues = manifest.issues || [];
+  if (issues.length) {
+    sections.push(section('issues', `Analysis messages (${issues.length})`, issueGroups(issues)));
+  }
   if (manifest.flags.length) {
     sections.push(section('flags', `Automatic flags (${manifest.flags.length})`, manifest.flags.map((flag) => {
       const jump = flag.slices && flag.slices.length && S > 1;
@@ -1011,6 +1061,41 @@ function buildRail() {
     sections.push(section('log', 'Processing log', h('div', { class: 'log', text: payload.log.join('\n').trim() })));
   }
   return h('aside', { class: 'rail' }, sections);
+}
+const DOT = ['', '', 'borderline', 'fail'];
+function issueText(issue) { return issue.location ? `${issue.location}: ${issue.message}` : issue.message; }
+function issueRow(issue, showCode = true) {
+  const jump = issue.slices && issue.slices.length && S > 1;
+  const details = issue.details || [];
+  return h('div', { class: `flag issue${jump ? ' jump' : ''}`, onclick: jump ? () => jumpFlag(issue) : null },
+    h('div', { class: 'head' }, h('span', { class: `dot ${DOT[issue.severity] || ''}` }),
+      showCode ? h('span', { class: 'mono code', text: issue.code }) : null,
+      h('span', { text: issueText(issue) })),
+    issue.hint ? h('div', { class: 'detail', text: issue.hint }) : null,
+    details.length ? h('ul', { class: 'issue-details' }, details.map((line) => h('li', { text: line }))) : null);
+}
+// Issues sharing a code, in first-seen order: [[code, [issue, ...]], ...]
+function groupIssues(issues) {
+  const groups = new Map();
+  for (const issue of issues) {
+    if (!groups.has(issue.code)) groups.set(issue.code, []);
+    groups.get(issue.code).push(issue);
+  }
+  return [...groups.entries()];
+}
+// One collapsible group per code in the side panel; single issues are shown directly.
+function issueGroups(issues) {
+  return groupIssues(issues).map(([code, items]) => {
+    if (items.length === 1) return issueRow(items[0]);
+    const worst = Math.max(...items.map((issue) => issue.severity || 0));
+    return h('details', { class: 'issue-group' },
+      h('summary', {}, h('span', { class: `dot ${DOT[worst] || ''}` }), h('span', { class: 'mono code', text: code }),
+        h('span', { class: 'muted', text: `${items.length} messages` })),
+      items.map((issue) => issueRow(issue, false)));
+  });
+}
+function joinSlices(items) {
+  return [...new Set(items.flatMap((issue) => issue.slices || []))].sort((a, b) => a - b);
 }
 function jumpFlag(flag) {
   const next = flag.slices.find((index) => index > state.slice);
@@ -1087,7 +1172,7 @@ function exportVerdict() {
   const header = ['Filename', 'scan_type', 'eye', 'verdict', ...STRUCTURES.map(([id]) => `flag_${id}`), 'note', 'auto_flags', 'severity', 'reviewer', 'timestamp'];
   const row = [manifest.source || `${manifest.filename}.vol`, manifest.scan_type, manifest.eye, state.verdict.grade,
     ...STRUCTURES.map(([id]) => (state.verdict.flags[id] ? 1 : 0)), state.verdict.note,
-    manifest.flags.map((flag) => flag.id).join(';'), manifest.severity, '', new Date().toISOString()];
+    [...manifest.flags.map((flag) => flag.id), ...new Set((manifest.issues || []).filter((issue) => issue.severity > 1).map((issue) => issue.code))].join(';'), manifest.severity, '', new Date().toISOString()];
   const blob = new Blob([header.map(csvCell).join(',') + '\n' + row.map(csvCell).join(',') + '\n'], { type: 'text/csv' });
   const link = h('a', { href: URL.createObjectURL(blob), download: `${manifest.filename}_qc.csv` });
   link.click();
@@ -1188,7 +1273,12 @@ function bindKeys() {
         if (type === 'keydown' && (event.key === 'Escape' || event.key === 'Enter')) event.target.blur();
         return;
       }
-      if (payload.failed && !/^[pbfnjkt?,]$/i.test(event.key)) return;
+      if (type === 'keydown' && edit.active && (event.ctrlKey || event.metaKey)) {
+        const lower = event.key.toLowerCase();
+        if (lower === 'z' && !event.shiftKey) { doUndo(); event.preventDefault(); return; }
+        if (lower === 'y' || (lower === 'z' && event.shiftKey)) { doRedo(); event.preventDefault(); return; }
+      }
+      if (payload.failed && !payload.oct && !/^[pbfnjkt?,]$/i.test(event.key)) return;
       if (handleKey(type, event)) event.preventDefault();
     });
   }
@@ -1210,7 +1300,7 @@ function bindHub() {
       applyTheme();
       if (ui.ready) ui.ready();
       if (ui.grades) renderVerdict();
-    } else if (message.type === 'key' && (!payload.failed || /^[pbfnt?]$/i.test(message.key))) {
+    } else if (message.type === 'key' && (payload.oct || !payload.failed || /^[pbfnt?]$/i.test(message.key))) {
       handleKey(message.event, message);
     } else if (message.type === 'saved') {
       ui.saved.textContent = message.text || '';
@@ -1218,12 +1308,666 @@ function bindHub() {
   });
 }
 
+// --------------------------------------------------------------- edit mode
+const AVOD_VAL = { bg: 0, vein: 127, artery: 191, disc: 255 };
+const edit = {
+  active: false,
+  target: null,
+  tool: 'point',
+  brush: 8,
+  dirty: false,
+  busy: false,
+  undo: [],
+  redo: [],
+  sloBinary: null,
+  sloAvod: null,
+  sloFoveaEdited: false,
+  octFoveaEdited: false,
+  sloBinaryEdited: false,
+  sloAvodEdited: false,
+  choroidSlices: new Set(),
+  curvePoints: {},
+  curveDrag: null,
+  discDrag: null,
+  lastPt: null,
+};
+
+function availableEditTargets() {
+  const list = [];
+  if (slo) {
+    list.push(['slo_fovea', 'SLO Fovea']);
+    list.push(['slo_avod', 'SLO Artery/Vein/Disc']);
+    list.push(['slo_binary', 'SLO Vessels']);
+  }
+  if (manifest.scan_type !== 'Peripapillary') {
+    list.push(['oct_fovea', 'OCT Fovea']);
+  }
+  list.push(['CHORupper', 'Choroid Upper']);
+  list.push(['CHORlower', 'Choroid Lower']);
+  return list;
+}
+
+function imageToAlphaMask(img, w, h) {
+  const out = new Uint8Array(w * h);
+  if (!img) return out;
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(img, 0, 0, w, h);
+  const rgba = ctx.getImageData(0, 0, w, h).data;
+  for (let i = 0; i < out.length; i++) out[i] = rgba[4 * i + 3] > 127 || rgba[4 * i] > 127 ? 255 : 0;
+  return out;
+}
+
+function maskToCanvas(arr, w, h, matchFn) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  const img = ctx.createImageData(w, h);
+  for (let i = 0; i < arr.length; i++) {
+    if (matchFn(arr[i])) {
+      img.data[4 * i] = 255;
+      img.data[4 * i + 1] = 255;
+      img.data[4 * i + 2] = 255;
+      img.data[4 * i + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return c;
+}
+
+function grayArrayToPngDataUrl(arr, w, h) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  const img = ctx.createImageData(w, h);
+  for (let i = 0; i < arr.length; i++) {
+    const v = arr[i];
+    img.data[4 * i] = v;
+    img.data[4 * i + 1] = v;
+    img.data[4 * i + 2] = v;
+    img.data[4 * i + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  return c.toDataURL('image/png');
+}
+
+function ensureSloBinaryBuffer() {
+  if (!slo) return null;
+  if (!edit.sloBinary) edit.sloBinary = imageToAlphaMask(maskImages.vessels, slo.width, slo.height);
+  return edit.sloBinary;
+}
+
+function ensureSloAvodBuffer() {
+  if (!slo) return null;
+  if (!edit.sloAvod) {
+    const w = slo.width, h = slo.height;
+    const buf = new Uint8Array(w * h);
+    const vein = imageToAlphaMask(maskImages.vein, w, h);
+    const artery = imageToAlphaMask(maskImages.artery, w, h);
+    const disc = imageToAlphaMask(maskImages.disc, w, h);
+    for (let i = 0; i < buf.length; i++) {
+      if (disc[i]) buf[i] = AVOD_VAL.disc;
+      else if (artery[i]) buf[i] = AVOD_VAL.artery;
+      else if (vein[i]) buf[i] = AVOD_VAL.vein;
+    }
+    edit.sloAvod = buf;
+  }
+  return edit.sloAvod;
+}
+
+function refreshSloMaskPreviews() {
+  if (!slo) return;
+  const w = slo.width, h = slo.height;
+  if (edit.sloBinary) {
+    maskImages.vessels = maskToCanvas(edit.sloBinary, w, h, (v) => v > 127);
+  }
+  if (edit.sloAvod) {
+    maskImages.artery = maskToCanvas(edit.sloAvod, w, h, (v) => v === AVOD_VAL.artery);
+    maskImages.vein = maskToCanvas(edit.sloAvod, w, h, (v) => v === AVOD_VAL.vein);
+    maskImages.disc = maskToCanvas(edit.sloAvod, w, h, (v) => v === AVOD_VAL.disc);
+  }
+  tintCache = new WeakMap();
+  redraw(1);
+}
+
+function curveKey(layerKey, sliceIdx = state.slice) { return `${layerKey}:${sliceIdx}`; }
+
+function getCurveControlPoints(layerKey, sliceIdx = state.slice) {
+  const key = curveKey(layerKey, sliceIdx);
+  if (edit.curvePoints[key]) return edit.curvePoints[key];
+  let arr = traces[layerKey];
+  if (!arr) {
+    arr = new Float32Array(S * N);
+    arr.fill(NaN);
+    traces[layerKey] = arr;
+  }
+  const base = sliceIdx * N;
+  let first = -1, last = -1;
+  for (let x = 0; x < N; x++) {
+    const v = arr[base + x];
+    if (v === v) { if (first < 0) first = x; last = x; }
+  }
+  if (first < 0) { first = Math.round(N * 0.05); last = Math.round(N * 0.95); }
+  const count = 15;
+  const pts = [];
+  for (let i = 0; i < count; i++) {
+    const x = Math.round(first + (last - first) * (i / (count - 1)));
+    const y = arr[base + x];
+    pts.push([x, y === y ? y : M * (layerKey === 'CHORupper' ? 0.55 : 0.7)]);
+  }
+  edit.curvePoints[key] = pts;
+  return pts;
+}
+
+function applyCurveControlPoints(layerKey, sliceIdx = state.slice) {
+  const pts = getCurveControlPoints(layerKey, sliceIdx);
+  const arr = traces[layerKey];
+  if (!arr || pts.length < 2) return;
+  pts.sort((a, b) => a[0] - b[0]);
+  const base = sliceIdx * N;
+  for (let x = 0; x < N; x++) arr[base + x] = NaN;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const [x0, y0] = pts[i], [x1, y1] = pts[i + 1];
+    const start = clamp(Math.round(x0), 0, N - 1);
+    const end = clamp(Math.round(x1), 0, N - 1);
+    const span = Math.max(1, end - start);
+    for (let x = start; x <= end; x++) {
+      const t = (x - start) / span;
+      arr[base + x] = clamp(y0 + (y1 - y0) * t, 0, M - 1);
+    }
+  }
+  edit.choroidSlices.add(sliceIdx);
+}
+
+function drawCurveHandles(ctx, pane, layerKey) {
+  const pts = getCurveControlPoints(layerKey, state.slice);
+  const c = color(layerKey);
+  for (let i = 0; i < pts.length; i++) {
+    const [sx, sy] = pane.toScreen(pts[i][0] + 0.5, pts[i][1] + 0.5);
+    const active = edit.curveDrag && edit.curveDrag.index === i;
+    ctx.fillStyle = active ? '#ffffff' : c;
+    ctx.strokeStyle = '#000000';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(sx, sy, active ? 6 : 4.5, 0, 2 * Math.PI);
+    ctx.fill();
+    ctx.stroke();
+  }
+}
+
+function snapshotForUndo() {
+  const snap = {
+    sloFovea: slo && slo.fovea ? [...slo.fovea] : null,
+    octFovea: oct.foveas[state.slice] ? [...oct.foveas[state.slice]] : null,
+    slice: state.slice,
+    sloBinary: edit.sloBinary ? new Uint8Array(edit.sloBinary) : null,
+    sloAvod: edit.sloAvod ? new Uint8Array(edit.sloAvod) : null,
+    chorUpper: traces.CHORupper ? new Float32Array(traces.CHORupper.subarray(state.slice * N, (state.slice + 1) * N)) : null,
+    chorLower: traces.CHORlower ? new Float32Array(traces.CHORlower.subarray(state.slice * N, (state.slice + 1) * N)) : null,
+    curvePoints: JSON.parse(JSON.stringify(edit.curvePoints)),
+    flags: {
+      sloFoveaEdited: edit.sloFoveaEdited,
+      octFoveaEdited: edit.octFoveaEdited,
+      sloBinaryEdited: edit.sloBinaryEdited,
+      sloAvodEdited: edit.sloAvodEdited,
+      choroidSlices: [...edit.choroidSlices],
+    },
+  };
+  edit.undo.push(snap);
+  if (edit.undo.length > 30) edit.undo.shift();
+  edit.redo.length = 0;
+  updateEditUi();
+}
+
+function restoreSnapshot(snap) {
+  if (!snap) return;
+  if (slo && snap.sloFovea) slo.fovea = [...snap.sloFovea];
+  oct.foveas[snap.slice] = snap.octFovea ? [...snap.octFovea] : null;
+  if (snap.sloBinary) edit.sloBinary = new Uint8Array(snap.sloBinary);
+  if (snap.sloAvod) edit.sloAvod = new Uint8Array(snap.sloAvod);
+  if (traces.CHORupper && snap.chorUpper) traces.CHORupper.set(snap.chorUpper, snap.slice * N);
+  if (traces.CHORlower && snap.chorLower) traces.CHORlower.set(snap.chorLower, snap.slice * N);
+  edit.curvePoints = JSON.parse(JSON.stringify(snap.curvePoints || {}));
+  edit.sloFoveaEdited = snap.flags.sloFoveaEdited;
+  edit.octFoveaEdited = snap.flags.octFoveaEdited;
+  edit.sloBinaryEdited = snap.flags.sloBinaryEdited;
+  edit.sloAvodEdited = snap.flags.sloAvodEdited;
+  edit.choroidSlices = new Set(snap.flags.choroidSlices || []);
+  edit.dirty = edit.sloFoveaEdited || edit.octFoveaEdited || edit.sloBinaryEdited || edit.sloAvodEdited || edit.choroidSlices.size > 0;
+  refreshSloMaskPreviews();
+  redraw(1);
+  updateEditUi();
+}
+
+function doUndo() {
+  if (!edit.undo.length) return;
+  const current = {
+    sloFovea: slo && slo.fovea ? [...slo.fovea] : null,
+    octFovea: oct.foveas[state.slice] ? [...oct.foveas[state.slice]] : null,
+    slice: state.slice,
+    sloBinary: edit.sloBinary ? new Uint8Array(edit.sloBinary) : null,
+    sloAvod: edit.sloAvod ? new Uint8Array(edit.sloAvod) : null,
+    chorUpper: traces.CHORupper ? new Float32Array(traces.CHORupper.subarray(state.slice * N, (state.slice + 1) * N)) : null,
+    chorLower: traces.CHORlower ? new Float32Array(traces.CHORlower.subarray(state.slice * N, (state.slice + 1) * N)) : null,
+    curvePoints: JSON.parse(JSON.stringify(edit.curvePoints)),
+    flags: {
+      sloFoveaEdited: edit.sloFoveaEdited,
+      octFoveaEdited: edit.octFoveaEdited,
+      sloBinaryEdited: edit.sloBinaryEdited,
+      sloAvodEdited: edit.sloAvodEdited,
+      choroidSlices: [...edit.choroidSlices],
+    },
+  };
+  edit.redo.push(current);
+  restoreSnapshot(edit.undo.pop());
+}
+
+function doRedo() {
+  if (!edit.redo.length) return;
+  snapshotForUndo();
+  edit.undo.pop(); // avoid clearing redo
+  const next = edit.redo.pop();
+  edit.undo.push({
+    sloFovea: slo && slo.fovea ? [...slo.fovea] : null,
+    octFovea: oct.foveas[state.slice] ? [...oct.foveas[state.slice]] : null,
+    slice: state.slice,
+    sloBinary: edit.sloBinary ? new Uint8Array(edit.sloBinary) : null,
+    sloAvod: edit.sloAvod ? new Uint8Array(edit.sloAvod) : null,
+    chorUpper: traces.CHORupper ? new Float32Array(traces.CHORupper.subarray(state.slice * N, (state.slice + 1) * N)) : null,
+    chorLower: traces.CHORlower ? new Float32Array(traces.CHORlower.subarray(state.slice * N, (state.slice + 1) * N)) : null,
+    curvePoints: JSON.parse(JSON.stringify(edit.curvePoints)),
+    flags: {
+      sloFoveaEdited: edit.sloFoveaEdited,
+      octFoveaEdited: edit.octFoveaEdited,
+      sloBinaryEdited: edit.sloBinaryEdited,
+      sloAvodEdited: edit.sloAvodEdited,
+      choroidSlices: [...edit.choroidSlices],
+    },
+  });
+  restoreSnapshot(next);
+}
+
+function paintCircle(buf, w, h, cx, cy, radius, value, predicate = null) {
+  const r2 = radius * radius;
+  const x0 = clamp(Math.floor(cx - radius), 0, w - 1);
+  const x1 = clamp(Math.ceil(cx + radius), 0, w - 1);
+  const y0 = clamp(Math.floor(cy - radius), 0, h - 1);
+  const y1 = clamp(Math.ceil(cy + radius), 0, h - 1);
+  for (let y = y0; y <= y1; y++) {
+    const dy = y - cy;
+    for (let x = x0; x <= x1; x++) {
+      const dx = x - cx;
+      if (dx * dx + dy * dy <= r2) {
+        const idx = y * w + x;
+        if (!predicate || predicate(buf[idx])) buf[idx] = value;
+      }
+    }
+  }
+}
+
+function paintStroke(buf, w, h, p0, p1, radius, value, predicate = null) {
+  const dist = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
+  const steps = Math.max(1, Math.ceil(dist / Math.max(1, radius * 0.35)));
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    paintCircle(buf, w, h, p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t, radius, value, predicate);
+  }
+}
+
+function setEditStatus(text, warn = false) {
+  if (!ui.editStatus) return;
+  ui.editStatus.textContent = text;
+  ui.editStatus.classList.toggle('warn', warn);
+}
+
+function setEditTarget(target) {
+  edit.target = target;
+  if (target === 'slo_fovea' || target === 'oct_fovea') edit.tool = 'point';
+  else if (target === 'slo_avod') edit.tool = 'artery';
+  else if (target === 'slo_binary') edit.tool = 'paint';
+  else if (target === 'CHORupper' || target === 'CHORlower') {
+    edit.tool = 'curve';
+    prefs.visible[target] = true;
+    prefs.visible.choroid_fill = true;
+  }
+  if (target === 'slo_fovea') prefs.visible.slo_fovea = true;
+  if (target === 'oct_fovea') prefs.visible.oct_fovea = true;
+  if (target === 'slo_avod') { prefs.visible.artery = true; prefs.visible.vein = true; prefs.visible.disc = true; }
+  if (target === 'slo_binary') prefs.visible.slo_vessels = true;
+  updateEditUi();
+  redraw(1);
+}
+
+function toggleEditMode(force) {
+  if (!SERVER || !payload.oct) return;
+  edit.active = force === undefined ? !edit.active : Boolean(force);
+  if (edit.active && !edit.target) {
+    const targets = availableEditTargets();
+    if (targets.length) setEditTarget(targets[0][0]);
+  }
+  if (ui.editToggle) ui.editToggle.setAttribute('aria-pressed', String(edit.active));
+  if (ui.editBar) ui.editBar.classList.toggle('open', edit.active);
+  updateEditUi();
+  redraw(1);
+}
+
+function handleSloEditPointer(type, event, ix, iy) {
+  if (!edit.active || !slo) return false;
+  if (!['slo_fovea', 'slo_avod', 'slo_binary'].includes(edit.target)) return false;
+  const x = clamp(ix, 0, slo.width - 1);
+  const y = clamp(iy, 0, slo.height - 1);
+
+  if (edit.target === 'slo_fovea') {
+    if (type === 'down') snapshotForUndo();
+    slo.fovea = [Math.round(x), Math.round(y)];
+    edit.sloFoveaEdited = true;
+    edit.dirty = true;
+    setEditStatus(`SLO fovea: (${slo.fovea[0]}, ${slo.fovea[1]})`);
+    updateEditUi();
+    redraw(1);
+    return true;
+  }
+
+  if (edit.target === 'slo_avod' && edit.tool === 'disc_ellipse') {
+    if (type === 'down') {
+      snapshotForUndo();
+      edit.discDrag = { x0: x, y0: y, x1: x, y1: y };
+    } else if (type === 'move' && edit.discDrag) {
+      edit.discDrag.x1 = x; edit.discDrag.y1 = y;
+      redraw(1);
+    } else if (type === 'up' && edit.discDrag) {
+      const { x0, y0, x1, y1 } = edit.discDrag;
+      const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+      const rx = Math.max(2, Math.abs(x1 - x0) / 2), ry = Math.max(2, Math.abs(y1 - y0) / 2);
+      const buf = ensureSloAvodBuffer();
+      const w = slo.width, h = slo.height;
+      for (let i = 0; i < buf.length; i++) if (buf[i] === AVOD_VAL.disc) buf[i] = 0;
+      for (let py = Math.max(0, Math.floor(cy - ry)); py <= Math.min(h - 1, Math.ceil(cy + ry)); py++) {
+        for (let px = Math.max(0, Math.floor(cx - rx)); px <= Math.min(w - 1, Math.ceil(cx + rx)); px++) {
+          const nx = (px - cx) / rx, ny = (py - cy) / ry;
+          if (nx * nx + ny * ny <= 1) buf[py * w + px] = AVOD_VAL.disc;
+        }
+      }
+      edit.discDrag = null;
+      edit.sloAvodEdited = true;
+      edit.dirty = true;
+      refreshSloMaskPreviews();
+      setEditStatus('Updated optic disc ellipse');
+      updateEditUi();
+    }
+    return true;
+  }
+
+  const isAvod = edit.target === 'slo_avod';
+  const buf = isAvod ? ensureSloAvodBuffer() : ensureSloBinaryBuffer();
+  let value = 255;
+  let pred = null;
+  if (isAvod) {
+    if (edit.tool === 'artery') value = AVOD_VAL.artery;
+    else if (edit.tool === 'vein') value = AVOD_VAL.vein;
+    else if (edit.tool === 'disc') value = AVOD_VAL.disc;
+    else if (edit.tool === 'relabel_a') { value = AVOD_VAL.artery; pred = (v) => v === AVOD_VAL.artery || v === AVOD_VAL.vein; }
+    else if (edit.tool === 'relabel_v') { value = AVOD_VAL.vein; pred = (v) => v === AVOD_VAL.artery || v === AVOD_VAL.vein; }
+    else value = 0;
+  } else {
+    value = edit.tool === 'erase' ? 0 : 255;
+  }
+
+  if (type === 'down') {
+    snapshotForUndo();
+    edit.lastPt = [x, y];
+    paintCircle(buf, slo.width, slo.height, x, y, edit.brush, value, pred);
+    if (isAvod) edit.sloAvodEdited = true; else edit.sloBinaryEdited = true;
+    edit.dirty = true;
+    refreshSloMaskPreviews();
+    updateEditUi();
+  } else if (type === 'move' && edit.lastPt) {
+    paintStroke(buf, slo.width, slo.height, edit.lastPt, [x, y], edit.brush, value, pred);
+    edit.lastPt = [x, y];
+    refreshSloMaskPreviews();
+  } else if (type === 'up') {
+    edit.lastPt = null;
+  }
+  return true;
+}
+
+function handleOctEditPointer(type, event, ix, iy, sx, sy) {
+  if (!edit.active) return false;
+  if (!['oct_fovea', 'CHORupper', 'CHORlower'].includes(edit.target)) return false;
+  const x = clamp(ix, 0, N - 1);
+  const y = clamp(iy, 0, M - 1);
+
+  if (edit.target === 'oct_fovea') {
+    if (type === 'down') snapshotForUndo();
+    oct.foveas[state.slice] = [Math.round(x), Math.round(y)];
+    edit.octFoveaEdited = true;
+    edit.dirty = true;
+    setEditStatus(`OCT fovea (slice ${state.slice + 1}): (${Math.round(x)}, ${Math.round(y)})`);
+    updateEditUi();
+    redraw(1);
+    return true;
+  }
+
+  const layerKey = edit.target;
+  const pts = getCurveControlPoints(layerKey, state.slice);
+  if (type === 'down') {
+    let best = -1, bestDist = 18;
+    for (let i = 0; i < pts.length; i++) {
+      const [px, py] = octPane.toScreen(pts[i][0] + 0.5, pts[i][1] + 0.5);
+      const d = Math.hypot(px - sx, py - sy);
+      if (d < bestDist) { bestDist = d; best = i; }
+    }
+    snapshotForUndo();
+    if (best < 0) {
+      // Snap nearest control point horizontally to clicked position
+      let nearest = 0, minDx = Infinity;
+      for (let i = 0; i < pts.length; i++) {
+        const dx = Math.abs(pts[i][0] - x);
+        if (dx < minDx) { minDx = dx; nearest = i; }
+      }
+      best = nearest;
+    }
+    edit.curveDrag = { layerKey, index: best };
+    pts[best][1] = y;
+    applyCurveControlPoints(layerKey, state.slice);
+    edit.dirty = true;
+    updateEditUi();
+    redraw(1);
+  } else if (type === 'move' && edit.curveDrag) {
+    const idx = edit.curveDrag.index;
+    const minX = idx > 0 ? pts[idx - 1][0] + 2 : 0;
+    const maxX = idx < pts.length - 1 ? pts[idx + 1][0] - 2 : N - 1;
+    pts[idx][0] = clamp(x, minX, maxX);
+    pts[idx][1] = y;
+    applyCurveControlPoints(layerKey, state.slice);
+    redraw(1);
+  } else if (type === 'up') {
+    edit.curveDrag = null;
+    redraw(1);
+  }
+  return true;
+}
+
+function syncBinaryFromAvod() {
+  if (!slo) return;
+  snapshotForUndo();
+  const avod = ensureSloAvodBuffer();
+  const bin = ensureSloBinaryBuffer();
+  for (let i = 0; i < bin.length; i++) {
+    bin[i] = (avod[i] === AVOD_VAL.artery || avod[i] === AVOD_VAL.vein) ? 255 : 0;
+  }
+  edit.sloBinaryEdited = true;
+  edit.dirty = true;
+  refreshSloMaskPreviews();
+  setEditStatus('Synced binary vessels from artery/vein mask');
+  updateEditUi();
+}
+
+async function saveAndRecompute() {
+  if (!SERVER || edit.busy || !edit.dirty) return;
+  edit.busy = true;
+  setEditStatus('Saving & recomputing measurements…');
+  updateEditUi();
+
+  const corr = {};
+  if (edit.sloFoveaEdited && slo && slo.fovea) corr.slo_fovea = slo.fovea;
+  if (edit.octFoveaEdited && oct.foveas[state.slice]) {
+    corr.oct_fovea = oct.foveas[state.slice];
+    corr.oct_fovea_slice = state.slice;
+  }
+  if (edit.sloBinaryEdited && edit.sloBinary && slo) {
+    corr.slo_binary_png = grayArrayToPngDataUrl(edit.sloBinary, slo.width, slo.height);
+  }
+  if (edit.sloAvodEdited && edit.sloAvod && slo) {
+    corr.slo_avod_png = grayArrayToPngDataUrl(edit.sloAvod, slo.width, slo.height);
+  }
+  if (edit.choroidSlices.size > 0) {
+    corr.choroid_boundaries = {};
+    for (const sIdx of edit.choroidSlices) {
+      const entry = {};
+      if (traces.CHORupper) {
+        const sub = traces.CHORupper.subarray(sIdx * N, (sIdx + 1) * N);
+        entry.CHORupper = Array.from(sub, (v) => (v === v ? Number(v.toFixed(2)) : null));
+      }
+      if (traces.CHORlower) {
+        const sub = traces.CHORlower.subarray(sIdx * N, (sIdx + 1) * N);
+        entry.CHORlower = Array.from(sub, (v) => (v === v ? Number(v.toFixed(2)) : null));
+      }
+      corr.choroid_boundaries[String(sIdx)] = entry;
+    }
+  }
+
+  try {
+    const data = await SERVER.request(
+      `/api/scans/${encodeURIComponent(manifest.filename)}/recompute`,
+      'POST',
+      { corrections: corr, collate: true },
+    );
+    if (!data || !data.ok) {
+      throw new Error((data && data.error) || 'Recompute failed');
+    }
+    edit.dirty = false;
+    setEditStatus('Recomputed! Refreshing…');
+    if (embedded) {
+      post({
+        type: 'recomputed',
+        filename: manifest.filename,
+        manifest: data.manifest,
+        has_corrections: data.has_corrections,
+      });
+    } else {
+      window.location.reload();
+    }
+  } catch (error) {
+    setEditStatus(`Recompute failed: ${error.message}`, true);
+  } finally {
+    edit.busy = false;
+    updateEditUi();
+  }
+}
+
+function buildEditBar() {
+  if (!SERVER || !payload.oct) return null;
+  ui.editTargets = h('div', { class: 'edit-group' });
+  ui.editTools = h('div', { class: 'edit-group' });
+  ui.editBrushWrap = h('div', { class: 'edit-group' });
+  ui.editBrushSlider = h('input', {
+    type: 'range', min: '1', max: '40', step: '1', value: String(edit.brush),
+    style: 'width:72px', 'aria-label': 'Brush size',
+  });
+  ui.editBrushOut = h('span', { class: 'mono muted', text: `${edit.brush}px` });
+  ui.editBrushSlider.addEventListener('input', () => {
+    edit.brush = Number(ui.editBrushSlider.value);
+    ui.editBrushOut.textContent = `${edit.brush}px`;
+  });
+  ui.editBrushWrap.append(h('span', { class: 'muted', text: 'Size' }), ui.editBrushSlider, ui.editBrushOut);
+
+  ui.editUndo = h('button', { class: 'edit-btn', text: 'Undo', title: 'Undo (Ctrl+Z)', onclick: doUndo });
+  ui.editRedo = h('button', { class: 'edit-btn', text: 'Redo', title: 'Redo (Ctrl+Y)', onclick: doRedo });
+  ui.editSave = h('button', {
+    class: 'edit-btn primary', text: 'Save & Recompute', onclick: saveAndRecompute,
+  });
+  ui.editStatus = h('span', { class: 'edit-status', text: 'Alt+drag to pan · scroll to zoom' });
+
+  ui.editBar = h('div', { class: 'edit-bar' },
+    ui.editTargets,
+    ui.editTools,
+    ui.editBrushWrap,
+    h('div', { class: 'edit-group' }, ui.editUndo, ui.editRedo),
+    ui.editSave,
+    ui.editStatus);
+  return ui.editBar;
+}
+
+function updateEditUi() {
+  if (!ui.editBar) return;
+  const targets = availableEditTargets();
+  ui.editTargets.replaceChildren(
+    ...targets.map(([id, label]) => h('button', {
+      class: `edit-btn${edit.target === id ? ' active' : ''}`,
+      'aria-pressed': String(edit.target === id),
+      text: label,
+      onclick: () => setEditTarget(id),
+    })),
+  );
+
+  const toolButtons = [];
+  let showBrush = false;
+  if (edit.target === 'slo_avod') {
+    showBrush = edit.tool !== 'disc_ellipse';
+    for (const [id, label] of [
+      ['artery', 'Artery'], ['vein', 'Vein'], ['relabel_a', 'Relabel→A'],
+      ['relabel_v', 'Relabel→V'], ['disc', 'Disc Brush'], ['disc_ellipse', 'Disc Ellipse'], ['erase', 'Erase'],
+    ]) {
+      toolButtons.push(h('button', {
+        class: `edit-btn${edit.tool === id ? ' active' : ''}`,
+        'aria-pressed': String(edit.tool === id),
+        text: label,
+        onclick: () => { edit.tool = id; updateEditUi(); },
+      }));
+    }
+  } else if (edit.target === 'slo_binary') {
+    showBrush = true;
+    for (const [id, label] of [['paint', 'Paint'], ['erase', 'Erase']]) {
+      toolButtons.push(h('button', {
+        class: `edit-btn${edit.tool === id ? ' active' : ''}`,
+        'aria-pressed': String(edit.tool === id),
+        text: label,
+        onclick: () => { edit.tool = id; updateEditUi(); },
+      }));
+    }
+    toolButtons.push(h('button', { class: 'edit-btn', text: 'Sync from AV', onclick: syncBinaryFromAvod }));
+  } else if (edit.target === 'slo_fovea' || edit.target === 'oct_fovea') {
+    toolButtons.push(h('span', { class: 'muted', text: 'Click or drag on image to place fovea' }));
+  } else if (edit.target === 'CHORupper' || edit.target === 'CHORlower') {
+    toolButtons.push(h('span', { class: 'muted', text: 'Drag curve points on B-scan' }));
+  }
+  ui.editTools.replaceChildren(...toolButtons);
+  ui.editBrushWrap.style.display = showBrush ? '' : 'none';
+  ui.editUndo.disabled = !edit.undo.length || edit.busy;
+  ui.editRedo.disabled = !edit.redo.length || edit.busy;
+  ui.editSave.disabled = !edit.dirty || edit.busy;
+  ui.editSave.textContent = edit.busy ? 'Recomputing…' : 'Save & Recompute';
+}
+
 // -------------------------------------------------------------------- boot
 function header() {
   const info = [manifest.scan_type, manifest.eye && `${manifest.eye} eye`, S > 1 && `${S} B-scans`].filter(Boolean).join(' · ');
   return h('header', { class: 'bar' },
     h('span', { class: 'title', text: manifest.filename }), h('span', { class: 'muted', text: info }),
-    h('div', { class: 'chips' }, manifest.flags.map((flag) => {
+    h('div', { class: 'chips' }, groupIssues((manifest.issues || []).filter((issue) => issue.severity > 1)).map(([code, items]) => {
+      const slices = joinSlices(items);
+      const jump = slices.length && S > 1;
+      const worst = Math.max(...items.map((issue) => issue.severity || 0));
+      const shown = items.slice(0, 3).map(issueText);
+      if (items.length > 3) shown.push(`...and ${items.length - 3} more (see Analysis messages in the side panel)`);
+      const tip = items.length === 1 && items[0].hint ? [...shown, items[0].hint] : shown;
+      return h('span', {
+        class: `chip code s${worst}${jump ? ' jump' : ''}`, 'data-tip': `${code}\n${tip.join('\n')}`,
+        'aria-label': `${code}: ${items.length} message(s)`, onclick: jump ? () => jumpFlag({ slices }) : null,
+      }, OctUI.icon('alert', 12), items.length > 1 ? `${code} ×${items.length}` : code);
+    }), manifest.flags.map((flag) => {
       const jump = flag.slices && flag.slices.length && S > 1;
       return h('span', {
         class: `chip s${flag.severity}${jump ? ' jump' : ''}`, 'data-tip': `${flag.label}\n${flag.detail}`, 'aria-label': flag.label,
@@ -1231,10 +1975,14 @@ function header() {
       }, OctUI.icon('flag', 12));
     })),
     h('span', { class: 'spacer' }),
-    payload.failed ? null : (ui.railButton = h('button', {
+    (SERVER && payload.oct) ? (ui.editToggle = h('button', {
+      class: 'edit-toggle', 'data-tip': 'Edit segmentations & recompute measurements',
+      'aria-pressed': 'false', text: 'Edit', onclick: () => toggleEditMode(),
+    })) : null,
+    payload.oct ? (ui.railButton = h('button', {
       class: 'icon quiet', 'data-tip': 'Hide or show the settings panel (.)', 'aria-label': 'Settings panel',
       'aria-pressed': String(!prefs.railHidden), onclick: toggleRail,
-    }, OctUI.icon('panel_right'))),
+    }, OctUI.icon('panel_right'))) : null,
     iconButton('moon', 'Light / dark theme (T)', () => handleKey('keydown', { key: 't' })),
     iconButton('help', 'Keyboard and mouse shortcuts (?)', () => ui.help.classList.add('open')));
 }
@@ -1245,9 +1993,10 @@ function helpCard() {
   return ui.help;
 }
 function bootFailed() {
-  app.append(header(),
+  app.append(header(), h('div'),
     h('div', { class: 'message' }, h('h1', { text: 'Analysis failed' }),
       h('p', { class: 'muted', text: 'OCTolyzer could not analyse this file, so there are no segmentations to review.' }),
+      (manifest.issues || []).length ? h('div', { class: 'issues' }, issueGroups(manifest.issues)) : null,
       h('div', { class: 'log', text: (payload.log || []).join('\n').trim() })),
     h('div'), buildVerdict(), helpCard());
 }
@@ -1255,7 +2004,7 @@ async function boot() {
   applyTheme();
   bindHub();
   bindKeys();
-  if (payload.failed) {
+  if (payload.failed && !payload.oct) {
     bootFailed();
   } else {
     if (typeof DecompressionStream === 'undefined') {
@@ -1284,11 +2033,12 @@ async function boot() {
     const stripHost = h('div', { class: 'strip' }, ui.strip);
     const scrub = h('div', { class: `scrub${S > 1 ? '' : ' single'}` }, ui.count, stripHost, ui.status);
     const stage = ui.stage = h('main', { class: `stage${slo ? '' : ' no-side'}` }, ui.main, ui.side);
-    app.append(header(), stage, scrub, buildVerdict(), helpCard());
+    app.append(header(), buildEditBar() || h('div'), stage, scrub, buildVerdict(), helpCard());
 
     octPane = new Pane(octHost, N, M);
     cleanPane = new Pane(cleanHost, N, M, octPane.view);
     octPane.onOverlay = drawOct;
+    octPane.onEditPointer = handleOctEditPointer;
     let wheel = 0;
     octPane.onScroll = (delta) => {
       if (S < 2) return false;
@@ -1305,6 +2055,7 @@ async function boot() {
       ui.side.prepend(sloHost);
       sloPane = new Pane(sloHost, slo.width, slo.height);
       sloPane.onOverlay = drawSlo;
+      sloPane.onEditPointer = handleSloEditPointer;
       sloPane.onHover = (x, y) => {
         if (x === null) { state.hover = null; redraw(1); return; }
         const hover = {};

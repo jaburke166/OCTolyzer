@@ -12,6 +12,7 @@ const PREFS_KEY = 'octolyzer-review-prefs';
 const REVIEWER_KEY = 'octolyzer-review-reviewer';
 const SIDEBAR_KEY = 'octolyzer-review-list-hidden';
 const root = document.getElementById('hub');
+const SERVER = window.__OCTOLYZER_SERVER__ || null;
 
 const state = {
   entries: [], current: null, rows: new Map(), reviewer: '', directory: null, folder: '',
@@ -91,7 +92,7 @@ function setVerdict(entry, verdict) {
     const row = {
       Filename: source(entry), scan_type: entry.manifest.scan_type, eye: entry.manifest.eye,
       verdict: verdict.grade || '', note: verdict.note || '',
-      auto_flags: (entry.manifest.flags || []).map((flag) => flag.id).join(';'),
+      auto_flags: [...(entry.manifest.flags || []).map((flag) => flag.id), ...new Set(shownIssues(entry.manifest).map((issue) => issue.code))].join(';'),
       severity: entry.manifest.severity || 0, reviewer: state.reviewer, timestamp: new Date().toISOString(),
     };
     for (const id of STRUCTURES) row[`flag_${id}`] = verdict.flags && verdict.flags[id] ? 1 : 0;
@@ -121,6 +122,18 @@ function scheduleSave() {
   saveTimer = setTimeout(save, 350);
 }
 async function save() {
+  if (SERVER) {
+    try {
+      await SERVER.request('/api/qc', 'POST', { csv: serialise() });
+      state.dirty = false;
+      const text = `Saved ${new Date().toLocaleTimeString()}`;
+      setStatus(`${CSV_NAME} · ${text.toLowerCase()}`);
+      sendToViewer({ type: 'saved', text });
+    } catch (error) {
+      setStatus(`Could not write ${CSV_NAME} via local server`, true);
+    }
+    return;
+  }
   if (!state.directory) {
     setStatus('Not saved to disk · export when done', true);
     return;
@@ -234,6 +247,17 @@ function openFallback(fileList) {
 
 // ---------------------------------------------------------------------- list
 const SHORT = { Ppole: 'Volume', Peripapillary: 'Peripap.' };
+// Coded warnings/errors from the analysis (info messages are not shown in the list).
+function shownIssues(manifest) { return (manifest.issues || []).filter((issue) => issue.severity > 1); }
+// Tooltip text: one line per code, with a count when a code repeats.
+function issueSummary(issues) {
+  const counts = new Map();
+  for (const issue of issues) {
+    const seen = counts.get(issue.code);
+    counts.set(issue.code, seen ? { ...seen, n: seen.n + 1 } : { n: 1, text: `${issue.location ? `${issue.location}: ` : ''}${issue.message}` });
+  }
+  return [...counts.entries()].map(([code, { n, text }]) => (n > 1 ? `${code} ×${n}` : `${code} ${text}`)).join('\n');
+}
 function visibleEntries() {
   const search = state.search.trim().toLowerCase();
   const entries = state.entries.filter((entry) => {
@@ -242,6 +266,7 @@ function visibleEntries() {
     if (state.type && entry.manifest.scan_type !== state.type) return false;
     if (state.status === 'unreviewed') return !grade;
     if (state.status === 'flagged') return (entry.manifest.flags || []).length > 0;
+    if (state.status === 'issues') return shownIssues(entry.manifest).length > 0;
     if (state.status) return grade === state.status;
     return true;
   });
@@ -262,12 +287,16 @@ function renderList() {
     const manifest = entry.manifest;
     const flags = manifest.flags || [];
     const worst = flags.reduce((max, flag) => Math.max(max, flag.severity || 0), 0);
+    const issues = shownIssues(manifest);
+    const worstIssue = issues.reduce((max, issue) => Math.max(max, issue.severity || 0), 0);
     const info = [manifest.failed ? 'Failed' : SHORT[manifest.scan_type] || manifest.scan_type, (manifest.eye || '').slice(0, 1)].filter(Boolean).join(' ');
     const node = h('div', { class: `item${entry === state.current ? ' current' : ''}`, role: 'option', onclick: () => select(entry) },
       h('span', { class: `dot ${verdictOf(entry).grade}` }),
       h('span', { class: 'name', text: manifest.filename }),
       h('span', { class: 'info' }, info, flags.length
         ? h('span', { class: `auto s${worst}`, 'data-tip': flags.map((flag) => flag.label).join('\n') }, OctUI.icon('flag', 11), String(flags.length))
+        : null, issues.length
+        ? h('span', { class: `auto s${worstIssue}`, 'data-tip': issueSummary(issues) }, OctUI.icon('alert', 11), String(issues.length))
         : null));
     entry.node = node;
     return node;
@@ -279,9 +308,47 @@ function showWelcome(text) {
   ui.welcome.style.display = '';
   ui.welcomeText.textContent = text;
 }
-async function select(entry) {
+async function loadFromServer() {
+  setStatus('Loading scans…');
+  try {
+    const [scansData, qcData] = await Promise.all([
+      SERVER.request('/api/scans', 'GET'),
+      SERVER.request('/api/qc', 'GET').catch(() => ({ csv: '' })),
+    ]);
+    const entries = (scansData.entries || []).map((item) => ({
+      manifest: item.manifest,
+      url: item.url,
+      has_corrections: Boolean(item.has_corrections),
+    }));
+    entries.sort((a, b) => a.manifest.filename.localeCompare(b.manifest.filename, undefined, { numeric: true }));
+    state.entries = entries;
+    state.directory = null;
+    state.folder = scansData.folder || SERVER.folder || 'Output';
+    state.rows = new Map();
+    mergeRows(parseCsv(qcData.csv || ''));
+    state.dirty = false;
+    ui.folder.textContent = state.folder;
+    ui.folder.title = state.folder;
+    const types = [...new Set(entries.map((entry) => entry.manifest.scan_type).filter(Boolean))].sort();
+    ui.type.replaceChildren(h('option', { value: '', text: 'All scan types' }), ...types.map((type) => h('option', { value: type, text: type })));
+    setStatus(entries.length ? `Connected · edits & ${CSV_NAME} save automatically` : 'No review files found in this folder', !entries.length);
+    renderList();
+    const first = visibleEntries().find((entry) => !verdictOf(entry).grade) || visibleEntries()[0];
+    if (first) select(first);
+    else showWelcome('No review files were found in this output folder.');
+  } catch (error) {
+    setStatus('Failed to connect to local OCTolyzer server', true);
+  }
+}
+async function select(entry, { cacheBust = false } = {}) {
   state.current = entry;
   renderList();
+  if (SERVER && entry.url) {
+    ui.welcome.style.display = 'none';
+    ui.frame.style.display = '';
+    ui.frame.src = cacheBust ? `${entry.url}?t=${Date.now()}` : entry.url;
+    return;
+  }
   const file = await entry.getFile();
   if (state.current !== entry) return;
   if (state.url) URL.revokeObjectURL(state.url);
@@ -323,7 +390,13 @@ window.addEventListener('message', (event) => {
     applyTheme();
   } else if (message.type === 'nav') move(message.delta);
   else if (message.type === 'panel') toggleSidebar();
-  else if (message.type === 'verdict' && state.current) {
+  else if (message.type === 'recomputed' && state.current) {
+    if (message.manifest) state.current.manifest = message.manifest;
+    state.current.has_corrections = Boolean(message.has_corrections);
+    renderList();
+    setStatus(`Recomputed ${state.current.manifest.filename}`);
+    select(state.current, { cacheBust: true });
+  } else if (message.type === 'verdict' && state.current) {
     const order = message.advance ? visibleEntries() : null;
     setVerdict(state.current, message.verdict);
     if (message.advance) {
@@ -357,7 +430,7 @@ for (const type of ['keydown', 'keyup']) {
   });
 }
 window.addEventListener('beforeunload', (event) => {
-  if (state.dirty && !state.directory) { event.preventDefault(); event.returnValue = ''; }
+  if (state.dirty && !state.directory && !SERVER) { event.preventDefault(); event.returnValue = ''; }
 });
 
 // ---------------------------------------------------------------------- boot
@@ -383,7 +456,7 @@ function build() {
   ui.type = h('select', { 'aria-label': 'Scan type' }, h('option', { value: '', text: 'All scan types' }));
   ui.type.addEventListener('change', () => { state.type = ui.type.value; renderList(); });
   ui.statusFilter = h('select', { 'aria-label': 'Review status' },
-    [['', 'All'], ['unreviewed', 'Unreviewed'], ['flagged', 'Auto-flagged'], ['pass', 'Pass'], ['borderline', 'Borderline'], ['fail', 'Fail']]
+    [['', 'All'], ['unreviewed', 'Unreviewed'], ['flagged', 'Auto-flagged'], ['issues', 'Analysis warnings'], ['pass', 'Pass'], ['borderline', 'Borderline'], ['fail', 'Fail']]
       .map(([value, text]) => h('option', { value, text })));
   ui.statusFilter.addEventListener('change', () => { state.status = ui.statusFilter.value; renderList(); });
   ui.sort = h('select', { 'aria-label': 'Sort order' },
@@ -419,6 +492,7 @@ function build() {
     h('main', { class: 'content' }, ui.frame, ui.welcome), ui.picker);
   renderList();
   toggleSidebar(Boolean(store(SIDEBAR_KEY)));
+  if (SERVER) loadFromServer();
 }
 build();
 // Entry point for loading files programmatically (used by tests).

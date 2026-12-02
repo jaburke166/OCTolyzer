@@ -3,6 +3,7 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 try:
     import cv2
@@ -186,6 +187,50 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(payload["maps"][0]["key"], "retina")
         self.assertEqual(payload["grid"]["diameters_um"], [1000, 3000, 6000])
 
+    def test_manifest_carries_coded_issues_with_zero_based_slices(self):
+        from octolyzer import issues
+
+        data = synthetic_data()
+        data["issues"] = [issues.make_issue("MAP-W401", bscan=2, layer="ILM_RNFL").to_dict(),
+                          issues.make_issue("OCT-I340").to_dict()]
+        manifest = json.loads(MANIFEST.search(builder.render_html(data)).group(1))
+        first = manifest["issues"][0]
+        self.assertEqual(first["code"], "MAP-W401")
+        self.assertEqual(first["severity"], 2)
+        self.assertEqual(first["location"], "B-scan 2")
+        self.assertEqual(first["slices"], [1])
+        self.assertEqual(manifest["issues"][1]["severity"], 1)
+
+    def test_failed_stub_shows_the_error_code(self):
+        from octolyzer import issues
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            issue = issues.make_issue("LOAD-E003", file="Broken.vol")
+            issues.write_json(output / "Broken" / "Broken_issues.json", [issue])
+            with patch("octolyzer.review.loader.load_partial_review_data", return_value=None):
+                stub = builder.build_failed_stub(output / "Broken.vol", output, [issue.line()])
+            manifest = json.loads(MANIFEST.search(stub.read_text(encoding="utf-8")).group(1))
+            self.assertEqual([entry["code"] for entry in manifest["issues"]], ["LOAD-E003"])
+            self.assertEqual(manifest["issues"][0]["severity"], 3)
+
+    def test_failed_stub_can_keep_raw_volume_and_segmentations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            partial = synthetic_data()
+            partial["failed"] = True
+            partial["log"] = ["Analysis failed after loading the scan."]
+            with patch("octolyzer.review.loader.load_partial_review_data", return_value=partial):
+                review_file = builder.build_failed_stub(output / "Synthetic_1.vol", output, ["failed"])
+            html = review_file.read_text(encoding="utf-8")
+            manifest = json.loads(MANIFEST.search(html).group(1))
+            payload = json.loads(PAYLOAD.search(html).group(1))
+            self.assertTrue(manifest["failed"])
+            self.assertEqual(manifest["n_scans"], 3)
+            self.assertTrue(payload["failed"])
+            self.assertIn("oct", payload)
+            self.assertIn("slo", payload)
+
     def test_script_breaking_text_is_escaped(self):
         data = synthetic_data()
         data["log"] = ["</script><script>alert(1)</script>", "<!-- comment"]
@@ -207,7 +252,8 @@ class BuilderTests(unittest.TestCase):
             output = Path(directory)
             review_file = builder.write_review(synthetic_data(), output)
             self.assertEqual(review_file, output / "review" / "Synthetic_1.html")
-            stub = builder.build_failed_stub(output / "Broken.vol", output, ["Failed to analyse Broken."])
+            with patch("octolyzer.review.loader.load_partial_review_data", return_value=None):
+                stub = builder.build_failed_stub(output / "Broken.vol", output, ["Failed to analyse Broken."])
             manifest = json.loads(MANIFEST.search(stub.read_text(encoding="utf-8")).group(1))
             self.assertTrue(manifest["failed"])
             self.assertEqual(manifest["source"], "Broken.vol")

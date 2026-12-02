@@ -21,10 +21,10 @@ from PIL import Image, ImageOps
 
 from octolyzer.measure.bscan.thickness_maps import grid
 from octolyzer.segment.octseg import choroidalyzer_inference, deepgpet_inference
-from octolyzer.segment.sloseg import fov_inference 
+from octolyzer.segment.sloseg import avo_inference, fov_inference, slo_inference
 from octolyzer.measure.bscan import bscan_measurements
 from octolyzer.measure.bscan.thickness_maps import map as map_module
-from octolyzer import analyse_slo, utils, collate_data, key_descriptions
+from octolyzer import analyse_slo, utils, collate_data, key_descriptions, issues, corrections
 
 KEY_LAYER_DICT = {"ILM": "Inner Limiting Membrane",
                   "RNFL": "Retinal Nerve Fiber Layer",
@@ -40,7 +40,14 @@ KEY_LAYER_DICT = {"ILM": "Inner Limiting Membrane",
                   "CHORupper": "Bruch's Membrane - Choroid boundary",
                   "CHORlower": "Choroid - Sclera boundary"}
 
-def analyse(path, 
+def analyse(path, save_path, *args, **kwargs):
+    fname_type = os.path.split(str(path))[1]
+    fname_path = os.path.join(str(save_path), fname_type.split(".")[0])
+    with issues.scope(fname_type, fname_path):
+        return _analyse_file(path, save_path, *args, **kwargs)
+
+
+def _analyse_file(path, 
             save_path, 
             choroidalyzer=None, 
             slo_model=None, 
@@ -244,8 +251,7 @@ def analyse(path,
             # reduce to default 1500 microns either side of fovea.
             if 2*macula_rum > 1e3*bscan_ROI:
                 mac_str = np.round(2*macula_rum/1e3, 3)
-                msg = f"""\nB-scan ROI smaller than requested distance to measure ({mac_str}mm > {roi_str}mm). 
-    Reducing feature measurement distance to default value of 1500 microns either side of fovea."""
+                msg = issues.report("OCT-W302", requested=mac_str, available=roi_str)
                 logging_list.append(msg)
                 if verbose:
                     print(msg)
@@ -275,43 +281,62 @@ def analyse(path,
     fname_output_path = os.path.join(save_path,f'{fname}_output.xlsx')
     slo_flag = have_slo and (analyse_slo_flag or scan_location == 'peripapillary')
 
-    # Check if manual annotation exists
+    # Check if manual annotation exists (interactive corrections/ or legacy .nii.gz)
+    saved_corrections = corrections.load_corrections(save_path)
+    has_interactive = corrections.has_pending_corrections(save_path)
     oct_fovea_nii_path = os.path.join(save_path, f"{fname}_oct_fovea_map.nii.gz")
-    if os.path.exists(oct_fovea_nii_path):
+    new_oct_fovea_point = saved_corrections.get("oct_fovea") if has_interactive else None
+    new_choroid_boundaries = saved_corrections.get("choroid_boundaries") if has_interactive else {}
+    new_choroid_flag = bool(new_choroid_boundaries)
+    if os.path.exists(oct_fovea_nii_path) or new_oct_fovea_point is not None:
         new_oct_fovea_flag = True
 
     # This should only be checked for under certain conditions, i.e. if we're analysing SLO
     # or if we're analysing peripapillary scan
+    new_slo_fovea_point = saved_corrections.get("slo_fovea") if has_interactive else None
+    has_corr_slo_binary = has_interactive and bool(saved_corrections.get("has_slo_binary"))
+    has_corr_slo_avod = has_interactive and bool(saved_corrections.get("has_slo_avod"))
     if slo_flag:
         binary_nii_path = os.path.join(save_path, f"{fname}_slo_binary_map.nii.gz")
         avod_nii_path = os.path.join(save_path, f"{fname}_slo_avod_map.nii.gz")
         slo_fovea_nii_path = os.path.join(save_path, f"{fname}_slo_fovea_map.nii.gz")
-        if os.path.exists(avod_nii_path):
+        if os.path.exists(avod_nii_path) or has_corr_slo_avod:
             new_avodmap_flag = True
-        if os.path.exists(binary_nii_path):
+        if os.path.exists(binary_nii_path) or has_corr_slo_binary:
             new_binary_flag = True
-        if os.path.exists(slo_fovea_nii_path):
+        if os.path.exists(slo_fovea_nii_path) or new_slo_fovea_point is not None:
             new_slo_fovea_flag = True
     slo_recompute = new_avodmap_flag + new_binary_flag + new_slo_fovea_flag
+    oct_recompute = new_oct_fovea_flag or new_choroid_flag
 
 
     try:
         # This is only not satisfied when either we are not analysing SLO, or when we have an OCT manual annotation and
         # NOT any SLO manual annotatons 
-        if slo_flag and (not new_oct_fovea_flag or slo_recompute):
+        if slo_flag and (not oct_recompute or slo_recompute):
            
             # Load in manual annotations if they exist, otherwise skip and start from scratch
             segmentation_dict = {}
-            if slo_recompute and os.path.exists(fname_output_path):     
-                msg = "\nDetected SLO manual annotation of the "
-                ind_df = pd.read_excel(fname_output_path, sheet_name="metadata")
+            if slo_recompute:
+                annotated = []
+                if os.path.exists(fname_output_path):
+                    ind_df = pd.read_excel(fname_output_path, sheet_name="metadata")
+                else:
+                    ind_df = pd.DataFrame(metadata, index=[0])
             
                 # Load in annotations if exists. If not, load in already saved segmentation
                 if new_avodmap_flag:
-                    msg += "artery-vein-optic disc mask, "
-                    new_avodmap = utils.load_annotation(avod_nii_path)
+                    annotated.append("artery-vein-optic disc mask")
+                    if os.path.exists(avod_nii_path):
+                        new_avodmap = utils.load_annotation(avod_nii_path)
+                    else:
+                        new_avodmap = corrections.load_slo_avod_channels(save_path)
                 else:
-                    avodmap = np.array(Image.open(os.path.join(save_path, f"{fname}_slo_avod_map.png")))
+                    avod_path = os.path.join(save_path, f"{fname}_slo_avod_map.png")
+                    if os.path.exists(avod_path):
+                        avodmap = np.array(Image.open(avod_path))
+                    else:
+                        avodmap = np.zeros(slo.shape[:2], dtype=np.uint8)
                     new_avodmap = np.concatenate([avodmap[...,np.newaxis]==191,
                                                 avodmap[...,np.newaxis]==255,
                                                 avodmap[...,np.newaxis]==127,
@@ -319,26 +344,45 @@ def analyse(path,
                 
                 # Same for binary vessel segmentations
                 if new_binary_flag:
-                    msg += "binary vessel mask, "
-                    new_binary = utils.load_annotation(binary_nii_path, binary=True)
+                    annotated.append("binary vessel mask")
+                    if os.path.exists(binary_nii_path):
+                        new_binary = utils.load_annotation(binary_nii_path, binary=True)
+                    else:
+                        new_binary = corrections.load_slo_binary_mask(save_path)
                 else:
-                    new_binary = np.array(ImageOps.grayscale(Image.open(os.path.join(save_path, f"{fname}_slo_binary_map.png"))))/255
+                    binary_path = os.path.join(save_path, f"{fname}_slo_binary_map.png")
+                    if os.path.exists(binary_path):
+                        new_binary = np.array(ImageOps.grayscale(Image.open(binary_path)))/255
+                    else:
+                        if slo_model is None or type(slo_model) != slo_inference.SLOSegmenter:
+                            slo_model = slo_inference.SLOSegmenter()
+                        new_binary = slo_model.predict_img(slo)
     
                 # If loading new fovea, update SLO metadata
                 if new_slo_fovea_flag:
-                    msg += "fovea mask."
-                    new_fovea = utils.load_annotation(slo_fovea_nii_path, binary=True)
-                    cv2.imwrite(os.path.join(save_path,f"{fname}_slo_fovea_map.png"), (255*new_fovea).astype(np.uint8))
+                    annotated.append("fovea mask")
+                    if os.path.exists(slo_fovea_nii_path):
+                        new_fovea_mask = utils.load_annotation(slo_fovea_nii_path, binary=True)
+                        new_fovea = fov_inference._get_fovea(new_fovea_mask)
+                    else:
+                        new_fovea = np.array([int(round(new_slo_fovea_point[0])), int(round(new_slo_fovea_point[1]))])
+                        new_fovea_mask = corrections.point_to_fovea_mask(new_fovea, slo.shape[:2])
+                    cv2.imwrite(os.path.join(save_path,f"{fname}_slo_fovea_map.png"), (255*new_fovea_mask).astype(np.uint8))
                     oct_metrics = True if scan_location == "peripapillary" else False
                     ind_df.loc[0,"slo_missing_fovea"] = False
                 else:
-                    new_fovea = np.array(ImageOps.grayscale(Image.open(os.path.join(save_path, f"{fname}_slo_fovea_map.png"))))/255
-                new_fovea = fov_inference._get_fovea(new_fovea)
+                    fovea_map_path = os.path.join(save_path, f"{fname}_slo_fovea_map.png")
+                    if os.path.exists(fovea_map_path):
+                        new_fovea_mask = np.array(ImageOps.grayscale(Image.open(fovea_map_path)))/255
+                        new_fovea = fov_inference._get_fovea(new_fovea_mask)
+                    else:
+                        if fov_model is None or type(fov_model) != fov_inference.FOVSegmenter:
+                            fov_model = fov_inference.FOVSegmenter()
+                        new_fovea_mask, new_fovea = fov_model.predict_img(slo)
                 ind_df.loc[0,["slo_fovea_x", "slo_fovea_y"]] = new_fovea[0], new_fovea[1]
     
                 # Only recomputing SLO metrics if manual annotations exist for retinal vessels
-                if analyse_slo_flag:
-                    msg += " Recomputing metrics if SLO retinal vessels were edited."
+                msg = issues.report("SLO-I206", what=", ".join(annotated))
                 print(msg)
                 logging_list.append(msg)
                     
@@ -347,38 +391,52 @@ def analyse(path,
                 segmentation_dict['binary_map'] = new_binary.astype(int)
                 segmentation_dict['metadata'] = dict(ind_df.iloc[0])
             
-            slo_analysis_output = analyse_slo.analyse(255*slo, 
-                                                      save_path,
-                                                      slo_scale, 
-                                                      slo_location, 
-                                                      eye,
-                                                      slo_model, 
-                                                      avo_model, 
-                                                      fov_model,
-                                                      save_images=save_ind_segmentations, 
-                                                      compute_metrics=slo_metrics, 
-                                                      verbose=verbose, 
-                                                      collate_segmentations=True, 
-                                                      segmentation_dict=segmentation_dict)
+            # If the AVOD mask is missing, generate it from the available binary
+            # mask rather than fabricating an empty segmentation.
+            avod_path = os.path.join(save_path, f"{fname}_slo_avod_map.png")
+            if slo_recompute and not new_avodmap_flag and not os.path.exists(avod_path):
+                if avo_model is None or type(avo_model) != avo_inference.AVOSegmenter:
+                    avo_model = avo_inference.AVOSegmenter()
+                new_avodmap, _ = avo_model.predict_img(slo, vbinmap=new_binary, location=slo_location)
+                segmentation_dict['avod_map'] = new_avodmap.astype(int)
+
+            slo_analysis_output = analyse_slo.analyse(255*slo,
+                                                          save_path,
+                                                          slo_scale,
+                                                          slo_location,
+                                                          eye,
+                                                          slo_model,
+                                                          avo_model,
+                                                          fov_model,
+                                                          save_images=save_ind_segmentations,
+                                                          compute_metrics=slo_metrics,
+                                                          verbose=verbose,
+                                                          collate_segmentations=True,
+                                                          segmentation_dict=segmentation_dict)
             slo_meta_df, slo_measure_dfs, _, slo_segmentations, slo_logging_list = slo_analysis_output
             logging_list.extend(slo_logging_list)
             slo_avimout = slo_segmentations[-1]
-    
+
             if new_slo_fovea_flag:
                 slo_meta_df.loc[0,"slo_missing_fovea"] = False
                 slo_meta_df.loc[0,["slo_fovea_x", "slo_fovea_y"]] = new_fovea[0], new_fovea[1]
             slo_missing_fovea = slo_meta_df.slo_missing_fovea.values[0].astype(bool)
             fovea_at_slo = slo_meta_df[["slo_fovea_x", "slo_fovea_y"]].values[0].astype(int)
 
-        # This should only be satisfied when there is an OCT B-scan fovea manual annotation.
+        # This should only be satisfied when there is an OCT manual annotation and no SLO recompute.
         # Only need the SLO measurements outputted
-        elif slo_flag and (new_oct_fovea_flag and not slo_recompute):
-            slo_meta_df, slo_measure_dfs, log = collate_data.load_files(save_path, 
-                                                                    logging_list=[], 
-                                                                    analyse_square=param_dict['analyse_square_grid'],
-                                                                    only_slo=1)
-            slo_analysis_output = slo_meta_df, slo_measure_dfs, slo, [], log
-            fovea_at_slo = slo_meta_df[["slo_fovea_x", "slo_fovea_y"]].values[0].astype(int)
+        elif slo_flag and (oct_recompute and not slo_recompute):
+            if os.path.exists(fname_output_path):
+                slo_meta_df, slo_measure_dfs, log = collate_data.load_files(save_path,
+                                                                        logging_list=[],
+                                                                        analyse_square=param_dict['analyse_square_grid'],
+                                                                        only_slo=1)
+                slo_analysis_output = slo_meta_df, slo_measure_dfs, slo, [], log
+                fovea_at_slo = slo_meta_df[["slo_fovea_x", "slo_fovea_y"]].values[0].astype(int)
+            else:
+                slo_analysis_output = None
+                fovea_at_slo = np.array([0, 0])
+                slo_missing_fovea = True
             
         # If we're not analysing the SLO at all
         else:
@@ -386,37 +444,39 @@ def analyse(path,
     
     # Unexpected error in SLO analysis
     except Exception as e:
-        user_fail = f"\nFailed to analyse SLO of {fname}."
+        user_fail = issues.report_exception("SLO-E200", e)
         if verbose:
             print(user_fail)
-        slo_log = utils.print_error(e, verbose)
-        slo_logging_list = [user_fail] + slo_log
-        logging_list.extend(slo_logging_list)
+        logging_list.append(user_fail)
         have_slo = False
         slo_analysis_output = None
 
     # If recomputed SLO metrics with manual annotations, OCT metrics will be recomputed if scan is disc-centred, 
-    # loaded in if macula-centred, unless a manual annotation for the OCT B-scan fovea has been inputted.
-    # Predicted SLO fovea doesn't impact macula-centred metrics, as Choroidalyzer is used to detect B-scan fovea, 
-    # which is cross-references onto SLO.
+    # loaded in if macula-centred, unless a manual annotation for the OCT B-scan fovea or choroid has been inputted.
     if slo_flag and slo_recompute:
 
-        # Renaming manual annotation files to prevent automatically re-computing metrics when they've already been used.
-        msg = f"Adding suffix '_used' to .nii.gz files to prevent automatic re-computing when re-running again."
-        if new_avodmap_flag:
+        # Renaming legacy .nii.gz manual annotation files to prevent automatically re-computing metrics when they've already been used.
+        renamed_any = False
+        if new_avodmap_flag and os.path.exists(avod_nii_path):
             os.rename(avod_nii_path, avod_nii_path.split('.nii.gz')[0]+"_used.nii.gz")
-        if new_binary_flag:
+            renamed_any = True
+        if new_binary_flag and os.path.exists(binary_nii_path):
             os.rename(binary_nii_path, binary_nii_path.split('.nii.gz')[0]+"_used.nii.gz")
-        if new_slo_fovea_flag:
+            renamed_any = True
+        if new_slo_fovea_flag and os.path.exists(slo_fovea_nii_path):
             os.rename(slo_fovea_nii_path, slo_fovea_nii_path.split('.nii.gz')[0]+"_used.nii.gz")
-        if verbose:
-            print(msg)
-        logging_list.append(msg)
+            renamed_any = True
+        if renamed_any:
+            msg = f"Adding suffix '_used' to .nii.gz files to prevent automatic re-computing when re-running again."
+            if verbose:
+                print(msg)
+            logging_list.append(msg)
 
         # save new SLO measurements
         if slo_analysis_output is not None:
             slo_measure_dfs = slo_analysis_output[1]
-            with pd.ExcelWriter(fname_output_path, engine = "openpyxl",  mode='a') as writer:
+            slo_excel_mode = "a" if os.path.exists(fname_output_path) else "w"
+            with pd.ExcelWriter(fname_output_path, engine="openpyxl", mode=slo_excel_mode) as writer:
                 workBook = writer.book
                 for df in slo_measure_dfs:  
                     if len(df) > 0:
@@ -428,8 +488,10 @@ def analyse(path,
                         finally:
                             df.to_excel(writer, sheet_name=f'slo_measurements_{z}', index=False)
 
-        # Load OCT measurements and return if macula-centred, unless we have an OCT fovea manual annotation
-        if scan_location == 'macular' and (not new_oct_fovea_flag or scan_type == 'Ppole'):
+        # Load OCT measurements and return if macula-centred, unless we have an OCT manual annotation
+        if scan_location == 'macular' and not oct_recompute and os.path.exists(fname_output_path):
+            if has_interactive:
+                corrections.mark_corrections_applied(save_path)
             ind_df, oct_dfs, log = collate_data.load_files(save_path, logging_list=[], only_oct=1, verbose=1)
             oct_analysis_output = ind_df, slo, bscan_data, oct_dfs, [], log
             return slo_analysis_output, oct_analysis_output
@@ -441,68 +503,155 @@ def analyse(path,
         print(msg)
 
     # Check if previous measurements exist for OCT, load in and return if so, unless manual annotation
-    # of OCT fovea exists and the scan type is not Ppole/Radial OR the scan is peripapillary
-    if os.path.exists(fname_output_path) and (not new_oct_fovea_flag or scan_type in ['Ppole', 'Radial']) and not slo_flag:
-        ind_df, oct_dfs, log = collate_data.load_files(save_path, logging_list=[], only_oct=1, verbose=1)
-        oct_analysis_output = ind_df, slo, bscan_data, oct_dfs, [], log
-        return slo_analysis_output, oct_analysis_output
-    
-    # Check to see if OCT fovea manual annotation has been inputted, and skip model instantiation and
-    # segmentation. Only valid for non-Ppole, non-Radial macular scans for the moment.
-    if new_oct_fovea_flag and scan_type not in ['Ppole', 'Radial', 'Peripapillary']:
+    # of OCT exists OR the scan is peripapillary with SLO recompute
+    if os.path.exists(fname_output_path) and not oct_recompute and not (slo_flag and slo_recompute and scan_location == "peripapillary") and not (not slo_flag and False):
+        if not slo_flag or (scan_location == "macular"):
+            if has_interactive:
+                corrections.mark_corrections_applied(save_path)
+            ind_df, oct_dfs, log = collate_data.load_files(save_path, logging_list=[], only_oct=1, verbose=1)
+            oct_analysis_output = ind_df, slo, bscan_data, oct_dfs, [], log
+            return slo_analysis_output, oct_analysis_output
 
-        # Output to end-user detection of OCT B-scan fovea manual annotation
-        msg = f"Detected manual annotation of OCT B-scan fovea for macular {scan_type}. Loading in segmentations and recomputing metrics."
-        if verbose:
-            print(msg)
-        logging_list.append(msg)
+    # Handle OCT manual annotations (fovea and/or choroid boundaries) without reloading models
+    if oct_recompute:
+        if new_oct_fovea_flag:
+            msg = issues.report("OCT-I340")
+            if verbose:
+                print(msg)
+            logging_list.append(msg)
+        if new_choroid_flag:
+            msg = issues.report("OCT-I341")
+            if verbose:
+                print(msg)
+            logging_list.append(msg)
 
-        # Load in new fovea manual annotation and save out, collect new fovea xy-coordinate
-        fmask = utils.load_annotation(oct_fovea_nii_path, binary=True)
-        fovea = fov_inference._get_fovea(fmask)
-        foveas = fovea.reshape(1,-1)
-        fovea_slice_num = 0
+        # Load existing metadata & choroid traces from previous workbook
+        prev_sheets = pd.read_excel(fname_output_path, sheet_name=None) if os.path.exists(fname_output_path) else {}
+        prev_meta = prev_sheets["metadata"].iloc[0] if "metadata" in prev_sheets and len(prev_sheets["metadata"]) else pd.Series(metadata)
 
-        # Load in available segmentations if analyse_choroid
-        if analyse_choroid:
-            # try:
-            vmask = np.array(ImageOps.grayscale(Image.open(os.path.join(save_path, f"{fname}_chorvessel_mask.png"))))/255
-            rtraces = []
-            for lyr in ['CHORupper', 'CHORlower']:
-                lyr_df = pd.read_excel(fname_output_path, sheet_name=f'segmentations_{lyr}').iloc[:,1:]
-                lyr_df['layer'] = lyr
-                rtraces.append(lyr_df)
-            rtraces = pd.concat(rtraces, axis=0)
-            rtraces = utils.sort_trace(rtraces)
-            rmask = utils.rebuild_mask(rtraces, img_shape=bscan_data[0].shape)
-            rvfmasks = np.concatenate([mask[np.newaxis] for mask in [rmask,
-                                                                    vmask, 
-                                                                    fmask]], axis=0).reshape(1, 3, *bscan_data.shape[1:])
-            # except:
-            #     msg = 'Unable to locate choroid segmentations. It appears analyse_choroid=0 in previous runs.'
-            #     if verbose:
-            #         print(msg)
-            #     logging_list.append(msg)
+        # Resolve fovea coordinates for macular scans
+        if scan_location != "peripapillary":
+            prev_fx = prev_meta.get("bscan_fovea_x", 0)
+            prev_fy = prev_meta.get("bscan_fovea_y", 0)
+            default_fovea = np.array([
+                int(round(float(prev_fx))) if pd.notna(prev_fx) else 0,
+                int(round(float(prev_fy))) if pd.notna(prev_fy) else 0,
+            ])
+            foveas = np.tile(default_fovea, (N_scans, 1))
+            fovea_slice_num = N_scans // 2
+            if new_oct_fovea_flag:
+                if os.path.exists(oct_fovea_nii_path):
+                    fmask_single = utils.load_annotation(oct_fovea_nii_path, binary=True)
+                    fovea = fov_inference._get_fovea(fmask_single)
+                    msg = "Adding suffix '_used' to .nii.gz file to prevent automatic re-computing when re-running again.\n"
+                    os.rename(oct_fovea_nii_path, oct_fovea_nii_path.split('.nii.gz')[0]+"_used.nii.gz")
+                    if verbose:
+                        print(msg)
+                    logging_list.append(msg)
+                else:
+                    fovea = np.array([int(round(new_oct_fovea_point[0])), int(round(new_oct_fovea_point[1]))])
+                    if saved_corrections.get("oct_fovea_slice") is not None:
+                        fovea_slice_num = int(np.clip(int(saved_corrections["oct_fovea_slice"]), 0, N_scans - 1))
+                foveas[fovea_slice_num] = fovea
+                if N_scans == 1:
+                    fovea_slice_num = 0
+            else:
+                fovea = foveas[fovea_slice_num]
+
+        # Build region & vessel masks from saved traces + user choroid boundary overrides
+        upper_df = prev_sheets.get("segmentations_CHORupper")
+        lower_df = prev_sheets.get("segmentations_CHORlower")
+        upper_rows = upper_df.drop(columns=["scan_number"], errors="ignore").to_numpy(dtype=np.float64) if upper_df is not None else None
+        lower_rows = lower_df.drop(columns=["scan_number"], errors="ignore").to_numpy(dtype=np.float64) if lower_df is not None else None
+        vessel_stack_path = os.path.join(save_path, f"{fname}_chorvessel_maps.npy")
+        vessel_single_path = os.path.join(save_path, f"{fname}_chorvessel_mask.png")
+        saved_vessels = None
+        if os.path.exists(vessel_stack_path):
+            saved_vessels = np.load(vessel_stack_path)
+        elif os.path.exists(vessel_single_path):
+            saved_vessels = (np.array(ImageOps.grayscale(Image.open(vessel_single_path))) / 255.0)[np.newaxis]
+
+        def _corrected_or_saved_choroid(slice_index):
+            override = new_choroid_boundaries.get(str(slice_index)) or {}
+            upper = override.get("CHORupper")
+            lower = override.get("CHORlower")
+            if upper is None and upper_rows is not None and slice_index < len(upper_rows):
+                upper = upper_rows[slice_index]
+            if lower is None and lower_rows is not None and slice_index < len(lower_rows):
+                lower = lower_rows[slice_index]
+            return upper, lower
+
+        missing_choroid_slices = [
+            slice_index
+            for slice_index in range(N_scans)
+            if analyse_choroid
+            and any(values is None for values in _corrected_or_saved_choroid(slice_index))
+        ]
+        predicted_rvfmasks = None
+        predicted_foveas = None
+        predicted_fov_scores = None
+        if missing_choroid_slices:
+            if scan_location == "peripapillary":
+                if deepgpet is None or type(deepgpet) != deepgpet_inference.DeepGPET:
+                    deepgpet = deepgpet_inference.DeepGPET()
+                predicted_rvfmasks = deepgpet.predict_list(bscan_data, soft_pred=True)
+            else:
+                if choroidalyzer is None or type(choroidalyzer) != choroidalyzer_inference.Choroidalyzer:
+                    choroidalyzer = choroidalyzer_inference.Choroidalyzer()
+                predicted_rvfmasks, predicted_foveas, predicted_fov_scores = choroidalyzer.predict_list(
+                    bscan_data, soft_pred=True
+                )
+
+        if scan_location == "peripapillary":
+            override = new_choroid_boundaries.get("0") or {}
+            u_row = override.get("CHORupper") if "CHORupper" in override else (upper_rows[0] if upper_rows is not None else np.full(N, np.nan))
+            l_row = override.get("CHORlower") if "CHORlower" in override else (lower_rows[0] if lower_rows is not None else np.full(N, np.nan))
+            if np.all(~np.isfinite(np.asarray(u_row, dtype=float))) or np.all(~np.isfinite(np.asarray(l_row, dtype=float))):
+                predicted_rvf = predicted_rvfmasks[0]
+                predicted_trace = utils.get_trace(predicted_rvf, 0.5, align=True)
+                if np.all(~np.isfinite(np.asarray(u_row, dtype=float))):
+                    u_row = np.asarray(predicted_trace[0])[:, 1]
+                if np.all(~np.isfinite(np.asarray(l_row, dtype=float))):
+                    l_row = np.asarray(predicted_trace[1])[:, 1]
+            rmask = corrections.traces_to_region_mask(u_row, l_row, (M, N))
+            rvfmasks = [rmask]
         else:
-            rvfmasks = np.concatenate([mask[np.newaxis] for mask in [np.zeros_like(fmask), 
-                                                                     np.zeros_like(fmask), 
-                                                                     fmask]], axis=0).reshape(1, 3, *bscan_data.shape[1:])
+            rvf_list = []
+            for s_idx in range(N_scans):
+                if analyse_choroid:
+                    override = new_choroid_boundaries.get(str(s_idx)) or {}
+                    u_row = override.get("CHORupper") if "CHORupper" in override else (upper_rows[s_idx] if upper_rows is not None and s_idx < len(upper_rows) else np.full(N, np.nan))
+                    l_row = override.get("CHORlower") if "CHORlower" in override else (lower_rows[s_idx] if lower_rows is not None and s_idx < len(lower_rows) else np.full(N, np.nan))
+                    predicted_rvf = None
+                    if predicted_rvfmasks is not None and s_idx < len(predicted_rvfmasks):
+                        predicted_rvf = predicted_rvfmasks[s_idx]
+                    predicted_trace = None
+                    if predicted_rvf is not None and (
+                        np.all(~np.isfinite(np.asarray(u_row, dtype=float)))
+                        or np.all(~np.isfinite(np.asarray(l_row, dtype=float)))
+                    ):
+                        predicted_trace = utils.get_trace(predicted_rvf[0], 0.5, align=True)
+                    if predicted_trace is not None:
+                        if np.all(~np.isfinite(np.asarray(u_row, dtype=float))):
+                            u_row = np.asarray(predicted_trace[0])[:, 1]
+                        if np.all(~np.isfinite(np.asarray(l_row, dtype=float))):
+                            l_row = np.asarray(predicted_trace[1])[:, 1]
+                    rmask = corrections.traces_to_region_mask(u_row, l_row, (M, N))
+                    if saved_vessels is not None and s_idx < len(saved_vessels):
+                        vmask = saved_vessels[s_idx].astype(np.float32)
+                    elif predicted_rvf is not None:
+                        vmask = predicted_rvf[1].astype(np.float32)
+                    else:
+                        vmask = np.zeros((M, N), dtype=np.float32)
+                else:
+                    rmask = np.zeros((M, N), dtype=np.float32)
+                    vmask = np.zeros((M, N), dtype=np.float32)
+                if not np.any(foveas[s_idx] > 0) and predicted_foveas is not None and s_idx < len(predicted_foveas):
+                    foveas[s_idx] = np.asarray(predicted_foveas[s_idx], dtype=int)
+                fmask = corrections.point_to_fovea_mask(foveas[s_idx], (M, N)) if np.any(foveas[s_idx] > 0) else np.zeros((M, N), dtype=np.float32)
+                rvf_list.append(np.stack([rmask, vmask, fmask], axis=0))
+            rvfmasks = np.stack(rvf_list, axis=0)
 
-        # Rename manual annotation so it isn't automatically detected upon re-running
-        msg = f"Adding suffix '_used' to .nii.gz file to prevent automatic re-computing when re-running again.\n"
-        os.rename(oct_fovea_nii_path, oct_fovea_nii_path.split('.nii.gz')[0]+"_used.nii.gz")
-        if verbose:
-            print(msg)
-        logging_list.append(msg)
-
-    # If OCT fovea manual annotations are by accident in Ppole/Radial/Peripapillary B-scans, load in OCT measurements
-    # and return as we do not support OCT fovea annotation for these scan types (invalid for peripapillary and not yet
-    # implemented for Ppole/Radial)
-    elif new_oct_fovea_flag and scan_type in ['Ppole', 'Radial', 'Peripapillary']:
-        ind_df, oct_dfs, log = collate_data.load_files(save_path, logging_list=[], only_oct=1, verbose=1)
-        oct_analysis_output = ind_df, slo, bscan_data, oct_dfs, [], log
-        return slo_analysis_output, oct_analysis_output
-        
     else:
         # Forcing model instantiation if unspecified
         # Choroid segmentation models - macular B-scans
@@ -616,7 +765,7 @@ All measurements are made with respect to the image axis (vertical) as this is a
             # Add warning to user if optic disc overlap is greater than 15% of the optic disc radius
             if od_overlap > 15:
                 od_warning = True
-                msg = f"WARNING: This overlap suggests the acquisition is off-centre from the optic disc. Please check scan/optic disc segmentation."
+                msg = issues.report("OCT-W330", percent=od_overlap)
                 logging_list.append(msg)
                 if verbose:
                     print(msg)
@@ -629,7 +778,7 @@ All measurements are made with respect to the image axis (vertical) as this is a
             od_warning = None
             od_overlap = None
             od_radius = None
-            msg = f"WARNING: Without SLO, peripapillary grid will be centred in the middle of the B-scan, and is likely off-centre"
+            msg = issues.report("OCT-W331")
             logging_list.append(msg)
             if verbose:
                 print(msg)
@@ -659,7 +808,7 @@ All measurements are made with respect to the image axis (vertical) as this is a
             # Pad thickness with zeros if segmentation doesn't extend to entire image
             stx, enx = tr[0][0,[0,-1],0]
             if thickness.shape[0] < N:
-                msg = f"\nWARNING: Peripapillary segmentation for layer {key} missing {np.round(100*((stx+(N-enx))/N),2)}% pixels. Interpolating thickness array linearly. Please check segmentation.\n"
+                msg = issues.report("OCT-W321", layer=key, percent=np.round(100*((stx+(N-enx))/N),1))
                 logging_list.append(msg)
                 if verbose:
                     print(msg)
@@ -757,6 +906,10 @@ All measurements are made with respect to the image axis (vertical) as this is a
     # Pipeline for macular linescans (H-line / V-line / AV-line / Radial)
     elif scan_type != "Ppole":
 
+        if not analyse_choroid:
+            rmasks = [np.zeros((M, N), dtype=np.float32) for _ in range(N_scans)]
+            vmasks = [np.zeros((M, N), dtype=np.float32) for _ in range(N_scans)]
+
         # Unpack segmentations if analysing choroid
         if analyse_choroid:
             
@@ -765,10 +918,26 @@ All measurements are made with respect to the image axis (vertical) as this is a
             rmasks = []
             vmasks = []
             vcmaps = []
-            for rvf in rvfmasks:
-                trace = utils.get_trace(rvf[0], 0.5, align=True)
-                rmask = utils.rebuild_mask(trace, img_shape=(M, N))
-                vmask = rmask.astype(float) * rvf[1].astype(float)
+            trace_valid = True
+            for slice_index in range(N_scans):
+                if slice_index < len(rvfmasks):
+                    rvf = rvfmasks[slice_index]
+                    try:
+                        trace = utils.get_trace(rvf[0], 0.5, align=True)
+                        if not len(trace) or np.asarray(trace).size == 0:
+                            raise ValueError("empty choroid trace")
+                        rmask = utils.rebuild_mask(trace, img_shape=(M, N))
+                        vmask = rmask.astype(float) * rvf[1].astype(float)
+                    except (IndexError, ValueError, TypeError):
+                        trace = np.zeros((2, 0, 2), dtype=np.float64)
+                        rmask = np.zeros((M, N), dtype=np.float32)
+                        vmask = np.zeros((M, N), dtype=np.float32)
+                        trace_valid = False
+                else:
+                    trace = np.zeros((2, 0, 2), dtype=np.float64)
+                    rmask = np.zeros((M, N), dtype=np.float32)
+                    vmask = np.zeros((M, N), dtype=np.float32)
+                    trace_valid = False
                 vcmap = np.concatenate([vmask[...,np.newaxis]] 
                                         + 2*[np.zeros_like(vmask)[...,np.newaxis]] 
                                         + [vmask[...,np.newaxis] > 0.01], axis=-1)
@@ -778,9 +947,16 @@ All measurements are made with respect to the image axis (vertical) as this is a
                 vcmaps.append(vcmap)
 
             # Add choroid layer segmentation key 
-            layer_pairwise["CHORupper_CHORlower"] = traces
-            layer_keys.append("CHORupper")
-            layer_keys.append("CHORlower")
+            if trace_valid:
+                layer_pairwise["CHORupper_CHORlower"] = traces
+                layer_keys.append("CHORupper")
+                layer_keys.append("CHORlower")
+            else:
+                analyse_choroid = False
+                logging_list.append(
+                    "Choroid segmentation was missing after processing; "
+                    "retinal results were retained without choroid measurements."
+                )
 
         # Analysis isn't entirely supported yet for AV-line scans, as they are not fixed around the fovea,
         # so just save out Bscan, SLO and the segmentations, do not measure.
@@ -799,6 +975,7 @@ All choroidal measurements are made {chor_measure_type}."""
             measure_dict = {}
             overlays = {'areas':[], 'thicks':[], 'macula_rum':macula_rum}
             for i in range(N_scans):
+                issues.set_context(bscan=i+1)
                 msg = f"B-scan {i+1}:"
                 logging_list.append(msg)
                 if verbose:
@@ -821,6 +998,7 @@ All choroidal measurements are made {chor_measure_type}."""
                             meas_type = chor_linescan_measure_type
 
                         # Logging
+                        issues.set_context(layer=key)
                         msg = f"    Measuring layer: {key}"
                         logging_list.append(msg)
                         if verbose:
@@ -864,9 +1042,7 @@ All choroidal measurements are made {chor_measure_type}."""
                 else:
 
                     # Warn user 
-                    msg = """Warning: The fovea has not been detected on the OCT B-scan.
-This could be because the fovea is not present in the scan, or because of a segmentation error.
-Skipping file and outputting -1s for measurements of each layer."""
+                    msg = issues.report("OCT-W301", bscan=i+1)
                     logging_list.append(msg)
                     if verbose:
                         print(msg)
@@ -889,6 +1065,8 @@ Skipping file and outputting -1s for measurements of each layer."""
                     overlays['areas'].append(overlay_areas)
                     overlays['thicks'].append(overlay_thicks)
 
+
+            issues.clear_context("bscan", "layer")
 
             # Stitch all B-scans to create "contact sheet" for checking
             # this is compatible for single linescans, radial scans and volume scans.
@@ -920,16 +1098,14 @@ Skipping file and outputting -1s for measurements of each layer."""
                                 os.path.join(segmentation_directory, f"{fname}.png"))
             
             else:
-                msg = f'Radial scan pattern with {N_scans} B-scans cannot currently be reshaped into single, composite image.\nThis is likely because the development team has not had access to this kind of radial scan before. Please raise an issue on the GitHub repository.'
+                msg = issues.report("OCT-W333", n_scans=N_scans, pattern="radial scan")
                 logging_list.append(msg)
                 if verbose:
                     print(msg)
                     
         # If AV-line scan no feature measurement or saving out of segmentations
         elif scan_type == "AV-line":
-            msg = f"""Scan location intersects arteries/veins and is not fovea-centred OR acquisition line is not horizontal/vertical.
-Measurements of thickness, area, etc. are not supported (yet).
-Instead, B-scan and SLO images are automatically saved out."""
+            msg = issues.report("OCT-W332")
             logging_list.append(msg)
             if verbose:
                 print(msg)
@@ -1103,6 +1279,7 @@ NOTE: Subregion volumes will not be computed for CVI map."""
         for key, seg in zip(ppole_keys, ppole_segs):
 
             # Log to user and take special care for choroid_vessel map
+            issues.set_context(layer=key)
             msg = f"    {key} thickness map"
             ves_chorsegs = None
             measure_type = "vertical"
@@ -1222,6 +1399,12 @@ NOTE: Subregion volumes will not be computed for CVI map."""
                                        grid_output, 
                                        gridvol_output]
 
+        issues.clear_context("layer")
+        for msg in grid.report_map_gaps():
+            logging_list.append(msg)
+            if verbose:
+                print(msg)
+
         # Log to user that maps are being saved out
         msg = f'Saving out key macular maps.'
         logging_list.append(msg)
@@ -1314,7 +1497,7 @@ NOTE: Subregion volumes will not be computed for CVI map."""
                                     os.path.join(segmentation_directory, f"{fname}.png"))
                
             else:
-                msg = f'Volume scan with {N_scans} B-scans cannot currently be reshaped into single composite image.\nThis is likely because the development team has not had access to this kind of volume scans before. Please raise an issue on the GitHub repository.'
+                msg = issues.report("OCT-W333", n_scans=N_scans, pattern="volume scan")
                 logging_list.append(msg)
                 if verbose:
                     print(msg)
@@ -1470,12 +1653,9 @@ NOTE: Subregion volumes will not be computed for CVI map."""
                         ytr_pad = np.pad(ytr, ((max(xst-1,0), N-xen)), mode="constant")
                         all_ytr[s_idx] = {i:ytr_pad[i] for i in range(N)}
                     except Exception as e:
-                        message = f"\nAn exception of type {type(e).__name__} occurred. Error description:\n{e.args[0]}"
-                        user_fail = f"Failed to store segmentations for B-scan {s_idx+1}/{N_scans} for layer {k}. Saving as NAs"
-                        log_save = [message, user_fail]
-                        logging_list.extend(log_save)
+                        user_fail = issues.report_exception("OCT-W322", e, bscan=s_idx+1, layer=k)
+                        logging_list.append(user_fail)
                         if verbose:
-                            print(message)
                             print(user_fail)
                         all_ytr[s_idx] = {i:np.nan for i in range(N)}
     
@@ -1523,6 +1703,9 @@ NOTE: Subregion volumes will not be computed for CVI map."""
         # write out layer keys
         key_df.to_excel(writer, sheet_name="layer_keys", index=False)
 
+    if has_interactive:
+        corrections.mark_corrections_applied(save_path)
+
     msg = f"\nSaved out metadata, measurements and segmentations."
     logging_list.append(msg)
     if verbose:
@@ -1553,3 +1736,6 @@ NOTE: Subregion volumes will not be computed for CVI map."""
             f.write(line+"\n")
         
     return slo_analysis_output, oct_analysis_output
+
+
+analyse.__doc__ = _analyse_file.__doc__

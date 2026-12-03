@@ -40,6 +40,8 @@ class CorrectionsStoreTests(unittest.TestCase):
             avod[2:5, 2:5] = corrections.AVOD_ARTERY
             avod[6:9, 6:9] = corrections.AVOD_VEIN
             avod[10:14, 10:14] = corrections.AVOD_DISC
+            oct_vessel = np.zeros((16, 16), dtype=np.uint8)
+            oct_vessel[1:6, 3:8] = 255
 
             saved = corrections.save_corrections(
                 scan_dir,
@@ -53,12 +55,14 @@ class CorrectionsStoreTests(unittest.TestCase):
                     },
                     "slo_binary_png": _png_data_uri(binary),
                     "slo_avod_png": _png_data_uri(avod),
+                    "oct_vessel_pngs": {"0": _png_data_uri(oct_vessel)},
                 },
             )
             self.assertEqual(saved["slo_fovea"], [120.4, 240.6])
             self.assertEqual(saved["oct_fovea"], [384.0, 210.0])
             self.assertTrue(saved["has_slo_binary"])
             self.assertTrue(saved["has_slo_avod"])
+            self.assertEqual(saved["oct_vessel_slices"], [0])
             self.assertTrue(corrections.has_pending_corrections(scan_dir, "Scan_1"))
 
             bin_loaded = corrections.load_slo_binary_mask(scan_dir)
@@ -70,6 +74,9 @@ class CorrectionsStoreTests(unittest.TestCase):
             self.assertEqual(int(avod_channels[..., 0].sum()), 9)   # artery
             self.assertEqual(int(avod_channels[..., 1].sum()), 16)  # disc
             self.assertEqual(int(avod_channels[..., 2].sum()), 9)   # vein
+            loaded_oct_vessels = corrections.load_oct_vessel_masks(scan_dir)
+            self.assertEqual(set(loaded_oct_vessels), {0})
+            self.assertEqual(int(loaded_oct_vessels[0].sum()), 25)
 
             corrections.mark_corrections_applied(scan_dir)
             self.assertFalse(corrections.has_pending_corrections(scan_dir, "Scan_1"))
@@ -194,6 +201,12 @@ class ReviewServerTests(unittest.TestCase):
                     scans = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(len(scans["entries"]), 1)
                     self.assertEqual(scans["entries"][0]["filename"], "Scan_1")
+
+                with urllib.request.urlopen(f"{url}api/status") as resp:
+                    status = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "*")
+                    self.assertEqual(status["output"], str(output_dir.resolve()))
+                    self.assertTrue(status["hub"].endswith("/review.html"))
 
                 # Missing token must be rejected with 403
                 bad_req = urllib.request.Request(

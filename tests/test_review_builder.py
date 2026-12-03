@@ -278,6 +278,8 @@ class BuilderTests(unittest.TestCase):
             self.assertEqual(hub.name, "review.html")
             self.assertNotIn("__HUB_JS__", hub_text)
             self.assertNotIn("__THEME_CSS__", hub_text)
+            self.assertIn("Opening OCTolyzer Review & Edit automatically", hub_text)
+            self.assertIn("http://127.0.0.1:18765/api/status", hub_text)
             # The hub must not mistake itself for a scan when it lists the folder.
             self.assertIsNone(MANIFEST.search(hub_text))
             self.assertEqual(list(output.glob("**/*.tmp")), [])

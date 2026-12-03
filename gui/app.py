@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 from enum import Enum
 from pathlib import Path
@@ -46,6 +48,7 @@ from gui.issue_log import (
     summary_message,
 )
 from gui.launcher import ensure_os_launcher
+from gui.protocol import ensure_background_review_server, register_protocol_handler
 from gui.runner import ProcessRunner
 from gui.updater import check_and_apply_update, restart_current_process
 from octolyzer.config_loader import ConfigError, write_config
@@ -442,9 +445,29 @@ class MainWindow(QMainWindow):
         self.runner = ProcessRunner(self)
         self._build_ui()
         self._restore_settings()
+        self._start_background_review_for_last_output()
         self.issues_button.setEnabled(self._issues_file() is not None)
         QApplication.instance().aboutToQuit.connect(self._wait_for_workers)
         self.refresh_environments()
+
+    def _start_background_review_for_last_output(self) -> None:
+        output = self.settings.value("last_output_directory", "")
+        if not output:
+            return
+        output_path = Path(str(output)).expanduser()
+        if not (output_path / REVIEW_HUB_FILENAME).is_file():
+            return
+        QTimer.singleShot(0, lambda: self._ensure_background_review(output_path))
+
+    @staticmethod
+    def _ensure_background_review(output_path: Path) -> None:
+        def launch() -> None:
+            try:
+                ensure_background_review_server(output_path)
+            except (OSError, RuntimeError, ValueError):
+                pass
+
+        threading.Thread(target=launch, name="octolyzer-review-daemon", daemon=True).start()
 
     def _build_ui(self) -> None:
         self.setWindowTitle("OCTolyzer")
@@ -1128,6 +1151,9 @@ class MainWindow(QMainWindow):
             self._set_ui_state(UiState.COMPLETED, "Analysis stopped by the user.")
         elif exit_code == 0:
             self._set_ui_state(UiState.COMPLETED, "Analysis completed successfully.")
+            output_path = Path(str(output_directory)).expanduser()
+            if (output_path / REVIEW_HUB_FILENAME).is_file():
+                self._ensure_background_review(output_path)
             if issues_text:
                 activity = f"Analysis completed. {issues_text}"
                 if flagged:
@@ -1248,7 +1274,8 @@ def main() -> int:
 
     try:
         ensure_os_launcher(runtime_root)
-    except OSError:
+        register_protocol_handler(runtime_root)
+    except (OSError, subprocess.SubprocessError):
         pass
 
     if os.environ.get("OCTOLYZER_UPDATED_ONCE") != "1":

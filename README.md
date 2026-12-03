@@ -289,6 +289,12 @@ Segmentations should be checked by eye before the measurements are used. OCTolyz
 
 Open `review.html` (or select **Review segmentations** in the desktop GUI), choose the output folder, and step through the scans:
 
+If OCTolyzer has been closed, open the original output folder's `review.html`.
+OCTolyzer keeps a detached localhost Review & Edit server for the latest output,
+so the page detects it and opens the editable hub automatically. No folder
+selection or external-application prompt is required. Directly opened review
+files remain read-only if OCTolyzer's background review server is not running.
+
 - Every segmentation is a separate layer which can be switched on/off and recoloured: each retinal layer boundary, the choroid boundaries and vessels, the fovea, the measured region of interest, and on the SLO the binary vessels, arteries, veins, optic disc, fovea and acquisition location. Hold the spacebar to hide all overlays momentarily.
 - Brightness, contrast, gamma, overlay opacity and line width are adjustable, with zoom (Ctrl + scroll), pan (drag) and an optional 1:1 micron aspect ratio.
 - The scan list (left) and settings panel (right) can be hidden, and either the B-scan or the en-face image expanded to fill the window using the icon in its top-right corner.

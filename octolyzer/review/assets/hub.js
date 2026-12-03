@@ -17,6 +17,9 @@ const REVIEWER_KEY = 'octolyzer-review-reviewer';
 const SIDEBAR_KEY = 'octolyzer-review-list-hidden';
 const root = document.getElementById('hub');
 const SERVER = window.__OCTOLYZER_SERVER__ || null;
+const STANDALONE_FILE = !SERVER && window.location.protocol === 'file:';
+const BACKGROUND_REVIEW_STATUS = 'http://127.0.0.1:18765/api/status';
+const EXPECTED_REVIEW_SCHEMA = 10;
 
 const state = {
   entries: [], current: null, rows: new Map(), reviewer: '', directory: null, folder: '',
@@ -196,6 +199,26 @@ function exportCsv() {
   link.click();
   URL.revokeObjectURL(link.href);
   if (!state.directory) { state.dirty = false; setStatus('Exported'); }
+}
+async function connectToBackgroundReviewServer() {
+  if (!STANDALONE_FILE) return;
+  try {
+    const response = await fetch(BACKGROUND_REVIEW_STATUS, {
+      cache: 'no-store',
+      mode: 'cors',
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const status = await response.json();
+    const expectedHub = new URL(window.location.href);
+    const servedHub = status.hub ? new URL(status.hub) : null;
+    if (!status.ok || Number(status.schema || 0) < EXPECTED_REVIEW_SCHEMA || !servedHub || servedHub.pathname !== expectedHub.pathname) {
+      throw new Error('No matching background ReviewServer');
+    }
+    setStatus('Opening OCTolyzer Review & Edit…');
+    window.location.replace(status.url);
+  } catch (error) {
+    setStatus('Review server not running · start OCTolyzer once to enable automatic editing', true);
+  }
 }
 function setStatus(text, warn = false) {
   ui.status.textContent = text;
@@ -510,7 +533,8 @@ function build() {
   ui.frame.addEventListener('load', sendInit);
   ui.welcomeText = h('p', { text: 'Choose the OCTolyzer output folder (the one containing analysis_output.xlsx). Each scan opens with its segmentations as layers; verdicts are saved to qc_review.csv in that folder.' });
   ui.welcome = h('div', { class: 'welcome' }, h('h1', { text: 'Review segmentations' }), ui.welcomeText,
-    h('button', { text: 'Open folder', onclick: openFolder }),
+    STANDALONE_FILE ? h('p', { text: 'Opening OCTolyzer Review & Edit automatically. No folder selection is required.' })
+      : h('button', { text: 'Open folder', onclick: openFolder }),
     window.showDirectoryPicker ? null : h('p', { text: 'This browser cannot write to the folder directly. Verdicts are kept in the browser; use the download button to save them. Chrome and Edge save automatically.' }));
 
   ui.toggle = h('button', {
@@ -534,6 +558,7 @@ function build() {
   renderList();
   toggleSidebar(Boolean(store(SIDEBAR_KEY)));
   if (SERVER) loadFromServer();
+  else if (STANDALONE_FILE) setTimeout(connectToBackgroundReviewServer, 100);
 }
 build();
 // Entry point for loading files programmatically (used by tests).

@@ -11,6 +11,15 @@ set -euo pipefail
 
 main() {
     # --- Step 1: Locate repository root & place OS launcher ---
+    PROTOCOL_PENDING_FILE="$HOME/Library/Application Support/OCTolyzer/pending-protocol-uri"
+    if [ "$#" -eq 0 ] && [ -f "$PROTOCOL_PENDING_FILE" ]; then
+        PENDING_PROTOCOL_URI="$(cat "$PROTOCOL_PENDING_FILE" 2>/dev/null || true)"
+        rm -f "$PROTOCOL_PENDING_FILE"
+        if [[ "$PENDING_PROTOCOL_URI" == octolyzer://* ]]; then
+            set -- "$PENDING_PROTOCOL_URI"
+        fi
+    fi
+
     local SCRIPT_DIR
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     if [ "$(basename "$SCRIPT_DIR")" = "launchers" ] && [ "$(basename "$(dirname "$SCRIPT_DIR")")" = "gui" ]; then
@@ -131,7 +140,19 @@ main() {
         fi
     fi
 
-    # --- Step 6: Launch GUI ---
+    # --- Step 6: Launch protocol hand-off or GUI ---
+    if [[ "${1:-}" == octolyzer://* ]]; then
+        if [ "$(uname -s)" = "Darwin" ]; then
+            PROTOCOL_LOG_DIR="$HOME/Library/Application Support/OCTolyzer"
+        else
+            PROTOCOL_LOG_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/octolyzer"
+        fi
+        mkdir -p "$PROTOCOL_LOG_DIR"
+        nohup .venv/bin/python "$REPO_ROOT/gui/protocol.py" "$1" \
+            >> "$PROTOCOL_LOG_DIR/protocol.log" 2>&1 &
+        exit 0
+    fi
+
     echo "Launching OCTolyzer GUI..."
     OCTOLYZER_UPDATED_ONCE=1 exec .venv/bin/python -m gui.app "$@"
 }

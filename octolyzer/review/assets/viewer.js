@@ -340,7 +340,7 @@ function defineLayers() {
   });
   for (const item of oct.layers) add(item.key, 'oct', item.key, true, item.name);
   if (traces.CHORupper && traces.CHORlower) add('choroid_fill', 'oct', 'Choroid region', false);
-  if (oct.vessels) add('chor_vessels', 'oct', 'Choroid vessels');
+  add('chor_vessels', 'oct', 'Choroid vessels', Boolean(oct.vessels));
   if (oct.foveas.some(Boolean)) add('oct_fovea', 'oct', 'Fovea');
   if (oct.roi_um) add('roi', 'oct', `Measured region (±${oct.roi_um} µm)`);
   if (slo) {
@@ -534,20 +534,23 @@ function drawOct(ctx, pane) {
     }
     ctx.lineWidth = prefs.lineWidth;
     for (const item of oct.layers) if (visible(item.key)) drawTrace(ctx, pane, item.key, first, last);
-    if (edit.active && (edit.target === 'CHORupper' || edit.target === 'CHORlower')) {
-      if (!oct.layers.some((item) => item.key === edit.target) && traces[edit.target]) {
-        drawTrace(ctx, pane, edit.target, first, last);
+    if (edit.active && edit.target === 'choroid') {
+      for (const layerKey of ['CHORupper', 'CHORlower']) {
+        if (!oct.layers.some((item) => item.key === layerKey) && traces[layerKey]) {
+          drawTrace(ctx, pane, layerKey, first, last);
+        }
       }
     }
-    if (edit.active && edit.choroidBaseline) {
-      if (edit.target === 'CHORupper') drawBaselineTrace(ctx, pane, 'CHORupper', first, last);
-      if (edit.target === 'CHORlower') drawBaselineTrace(ctx, pane, 'CHORlower', first, last);
+    if (edit.active && edit.choroidBaseline && edit.target === 'choroid') {
+      drawBaselineTrace(ctx, pane, 'CHORupper', first, last);
+      drawBaselineTrace(ctx, pane, 'CHORlower', first, last);
     }
     if (fovea && (visible('oct_fovea') || (edit.active && edit.octFoveaEdited))) {
       strokeMarker(ctx, ...pane.toScreen(fovea[0] + 0.5, fovea[1] + 0.5), color('oct_fovea'));
     }
-    if (edit.active && (edit.target === 'CHORupper' || edit.target === 'CHORlower')) {
-      drawCurveHandles(ctx, pane, edit.target);
+    if (edit.active && edit.target === 'choroid') {
+      drawCurveHandles(ctx, pane, 'CHORupper');
+      drawCurveHandles(ctx, pane, 'CHORlower');
     }
     ctx.restore();
   }
@@ -894,13 +897,18 @@ function renderDisplay() {
 let sliceToken = 0;
 async function setSlice(index) {
   index = clamp(Math.round(index), 0, S - 1);
+  clearPointSelection();
   state.slice = index;
   const token = ++sliceToken;
   updateSliceUi();
   redraw(1);
   if (!octImages[index]) octImages[index] = loadImage(oct.images[index]);
   if (oct.vessels && oct.vessels[index] && !vesselImages[index]) {
-    loadImage(oct.vessels[index]).then((image) => { vesselImages[index] = image; if (state.slice === index) redraw(1); });
+    loadImage(oct.vessels[index]).then((image) => {
+      if (!edit.octVessels.has(index)) vesselImages[index] = image;
+      else refreshOctVesselPreview(index);
+      if (state.slice === index) redraw(1);
+    });
   }
   const image = await octImages[index];
   if (token !== sliceToken) return;
@@ -1288,6 +1296,7 @@ function buildVerdict() {
 const HELP = [
   ['↑ ↓ / wheel', 'Previous / next B-scan'], ['[ ]', 'Previous / next flagged B-scan'],
   ['Ctrl + wheel, + −', 'Zoom'], ['Drag', 'Pan'], ['Double-click, R', 'Fit to window'],
+  ['Edit: Shift + drag', 'Select multiple choroid control points'], ['Edit: Delete / Backspace', 'Remove selected choroid points'],
   ['Edit: double-click curve', 'Add a choroid control point'], ['Edit: right-click point', 'Remove a choroid control point'],
   ['Edit: Space + drag', 'Pan while keeping Edit mode active'],
   ['1 – 9', 'Toggle OCT layer'], ['0', 'Toggle all OCT layers'], ['Space (hold)', 'Hide overlays'],
@@ -1315,6 +1324,7 @@ function handleKey(type, event) {
   if (event.ctrlKey || event.metaKey || event.altKey) return false;
   if (ui.help.classList.contains('open')) { ui.help.classList.remove('open'); return true; }
   const lower = key.length === 1 ? key.toLowerCase() : key;
+  if ((lower === 'Delete' || lower === 'Backspace') && deleteSelectedCurvePoints()) return true;
   switch (lower) {
     case 'ArrowUp': setSlice(state.slice - 1); return true;
     case 'ArrowDown': setSlice(state.slice + 1); return true;
@@ -1423,8 +1433,13 @@ const edit = {
   octFoveaEdited: false,
   sloBinaryEdited: false,
   sloAvodEdited: false,
+  octVesselEdited: false,
   choroidSlices: new Set(),
+  octVesselSlices: new Set(),
+  octVessels: new Map(),
   curvePoints: {},
+  selectedPoints: new Set(),
+  selectionRect: null,
   choroidBaseline: null,
   choroidMetrics: null,
   spacePan: false,
@@ -1443,8 +1458,8 @@ function availableEditTargets() {
   if (manifest.scan_type !== 'Peripapillary') {
     list.push(['oct_fovea', 'OCT Fovea']);
   }
-  list.push(['CHORupper', 'Choroid Upper']);
-  list.push(['CHORlower', 'Choroid Lower']);
+  list.push(['choroid', 'Choroid']);
+  list.push(['chor_vessels', 'Choroid vessels']);
   return list;
 }
 
@@ -1493,6 +1508,186 @@ function grayArrayToPngDataUrl(arr, w, h) {
   return c.toDataURL('image/png');
 }
 
+function avodArrayToPngDataUrl(arr, w, h) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  const img = ctx.createImageData(w, h);
+  for (let i = 0; i < arr.length; i++) {
+    let r = 0, g = 0, b = 0;
+    if (arr[i] === AVOD_VAL.artery) { r = 255; g = 70; b = 70; }
+    else if (arr[i] === AVOD_VAL.vein) { r = 70; g = 130; b = 255; }
+    else if (arr[i] === AVOD_VAL.disc) { r = 60; g = 220; b = 150; }
+    img.data[4 * i] = r;
+    img.data[4 * i + 1] = g;
+    img.data[4 * i + 2] = b;
+    img.data[4 * i + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  return c.toDataURL('image/png');
+}
+
+function pointArrayToPngDataUrl(point, w, h) {
+  const arr = new Uint8Array(w * h);
+  if (point && point.length === 2) {
+    const cx = Number(point[0]), cy = Number(point[1]);
+    for (let y = Math.max(0, Math.floor(cy - 8)); y <= Math.min(h - 1, Math.ceil(cy + 8)); y++) {
+      for (let x = Math.max(0, Math.floor(cx - 8)); x <= Math.min(w - 1, Math.ceil(cx + 8)); x++) {
+        if ((x - cx) ** 2 + (y - cy) ** 2 <= 64) arr[y * w + x] = 255;
+      }
+    }
+  }
+  return grayArrayToPngDataUrl(arr, w, h);
+}
+
+function dataUrlBytes(uri) {
+  const raw = atob(uri.split(',', 2)[1] || '');
+  return Uint8Array.from(raw, (char) => char.charCodeAt(0));
+}
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (const byte of bytes) crc = CRC32_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+function u32be(value) {
+  const out = new Uint8Array(4);
+  new DataView(out.buffer).setUint32(0, value >>> 0, false);
+  return out;
+}
+function concatBytes(parts) {
+  const total = parts.reduce((sum, part) => sum + part.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) { out.set(part, offset); offset += part.length; }
+  return out;
+}
+function pngChunk(type, data) {
+  const typeBytes = new TextEncoder().encode(type);
+  return concatBytes([
+    u32be(data.length),
+    typeBytes,
+    data,
+    u32be(crc32(concatBytes([typeBytes, data]))),
+  ]);
+}
+async function encodePngBytes(width, height, channels, pixels) {
+  const rowSize = width * channels;
+  const raw = new Uint8Array((rowSize + 1) * height);
+  for (let y = 0; y < height; y++) {
+    raw.set([0], y * (rowSize + 1));
+    raw.set(pixels.subarray(y * rowSize, (y + 1) * rowSize), y * (rowSize + 1) + 1);
+  }
+  const compressed = new Uint8Array(
+    await new Response(
+      new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate'))
+    ).arrayBuffer()
+  );
+  const ihdr = new Uint8Array(13);
+  const view = new DataView(ihdr.buffer);
+  view.setUint32(0, width, false);
+  view.setUint32(4, height, false);
+  ihdr[8] = 8;
+  ihdr[9] = channels === 1 ? 0 : 2;
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  return concatBytes([
+    new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', compressed),
+    pngChunk('IEND', new Uint8Array()),
+  ]);
+}
+function grayPngPixels(array) {
+  return Uint8Array.from(array, (value) => value > 127 ? 255 : 0);
+}
+function pointPngPixels(point, width, height) {
+  const pixels = new Uint8Array(width * height);
+  if (point && point.length === 2) {
+    const cx = Number(point[0]), cy = Number(point[1]);
+    for (let y = Math.max(0, Math.floor(cy - 8)); y <= Math.min(height - 1, Math.ceil(cy + 8)); y++) {
+      for (let x = Math.max(0, Math.floor(cx - 8)); x <= Math.min(width - 1, Math.ceil(cx + 8)); x++) {
+        if ((x - cx) ** 2 + (y - cy) ** 2 <= 64) pixels[y * width + x] = 255;
+      }
+    }
+  }
+  return pixels;
+}
+function avodRgbPixels(array) {
+  const pixels = new Uint8Array(array.length * 3);
+  for (let i = 0; i < array.length; i++) {
+    if (array[i] === AVOD_VAL.artery) { pixels[3 * i] = 255; pixels[3 * i + 1] = 70; pixels[3 * i + 2] = 70; }
+    else if (array[i] === AVOD_VAL.vein) { pixels[3 * i] = 70; pixels[3 * i + 1] = 130; pixels[3 * i + 2] = 255; }
+    else if (array[i] === AVOD_VAL.disc) { pixels[3 * i] = 60; pixels[3 * i + 1] = 220; pixels[3 * i + 2] = 150; }
+  }
+  return pixels;
+}
+function zipStore(files) {
+  const chunks = [];
+  const central = [];
+  let offset = 0;
+  const encodeName = (name) => new TextEncoder().encode(name);
+  for (const file of files) {
+    const name = encodeName(file.name);
+    const data = file.bytes;
+    const crc = crc32(data);
+    const local = new Uint8Array(30 + name.length);
+    const localView = new DataView(local.buffer);
+    localView.setUint32(0, 0x04034b50, true);
+    localView.setUint16(4, 20, true);
+    localView.setUint16(6, 0x0800, true);
+    localView.setUint16(8, 0, true);
+    localView.setUint16(10, 0, true);
+    localView.setUint16(12, 0, true);
+    localView.setUint32(14, crc, true);
+    localView.setUint32(18, data.length, true);
+    localView.setUint32(22, data.length, true);
+    localView.setUint16(26, name.length, true);
+    local.set(name, 30);
+    chunks.push(local, data);
+
+    const entry = new Uint8Array(46 + name.length);
+    const entryView = new DataView(entry.buffer);
+    entryView.setUint32(0, 0x02014b50, true);
+    entryView.setUint16(4, 20, true);
+    entryView.setUint16(6, 20, true);
+    entryView.setUint16(8, 0x0800, true);
+    entryView.setUint16(10, 0, true);
+    entryView.setUint16(12, 0, true);
+    entryView.setUint16(14, 0, true);
+    entryView.setUint32(16, crc, true);
+    entryView.setUint32(20, data.length, true);
+    entryView.setUint32(24, data.length, true);
+    entryView.setUint16(28, name.length, true);
+    entryView.setUint32(42, offset, true);
+    entry.set(name, 46);
+    central.push(entry);
+    offset += local.length + data.length;
+  }
+  const centralStart = offset;
+  let centralSize = 0;
+  for (const entry of central) { chunks.push(entry); centralSize += entry.length; }
+  const end = new Uint8Array(22);
+  const endView = new DataView(end.buffer);
+  endView.setUint32(0, 0x06054b50, true);
+  endView.setUint16(8, files.length, true);
+  endView.setUint16(10, files.length, true);
+  endView.setUint32(12, centralSize, true);
+  endView.setUint32(16, centralStart, true);
+  chunks.push(end);
+  return new Blob(chunks, { type: 'application/zip' });
+}
+
 function ensureSloBinaryBuffer() {
   if (!slo) return null;
   if (!edit.sloBinary) edit.sloBinary = imageToAlphaMask(maskImages.vessels, slo.width, slo.height);
@@ -1512,9 +1707,18 @@ function ensureSloAvodBuffer() {
       else if (artery[i]) buf[i] = AVOD_VAL.artery;
       else if (vein[i]) buf[i] = AVOD_VAL.vein;
     }
+
     edit.sloAvod = buf;
   }
+
   return edit.sloAvod;
+}
+
+function ensureOctVesselBuffer(sliceIdx = state.slice) {
+  if (edit.octVessels.has(sliceIdx)) return edit.octVessels.get(sliceIdx);
+  const buffer = imageToAlphaMask(vesselImages[sliceIdx], N, M);
+  edit.octVessels.set(sliceIdx, buffer);
+  return buffer;
 }
 
 function refreshSloMaskPreviews() {
@@ -1523,6 +1727,7 @@ function refreshSloMaskPreviews() {
   if (edit.sloBinary) {
     maskImages.vessels = maskToCanvas(edit.sloBinary, w, h, (v) => v > 127);
   }
+
   if (edit.sloAvod) {
     maskImages.artery = maskToCanvas(edit.sloAvod, w, h, (v) => v === AVOD_VAL.artery);
     maskImages.vein = maskToCanvas(edit.sloAvod, w, h, (v) => v === AVOD_VAL.vein);
@@ -1532,7 +1737,21 @@ function refreshSloMaskPreviews() {
   redraw(1);
 }
 
+function refreshOctVesselPreview(sliceIdx = state.slice) {
+  const buffer = edit.octVessels.get(sliceIdx);
+  if (!buffer) return;
+  vesselImages[sliceIdx] = maskToCanvas(buffer, N, M, (value) => value > 127);
+  redraw(1);
+}
+
 function curveKey(layerKey, sliceIdx = state.slice) { return `${layerKey}:${sliceIdx}`; }
+function curvePointKey(layerKey, index) { return `${layerKey}:${index}`; }
+function selectedCurvePoint(layerKey, index) { return edit.selectedPoints.has(curvePointKey(layerKey, index)); }
+
+function clearPointSelection() {
+  edit.selectedPoints.clear();
+  edit.selectionRect = null;
+}
 
 function getCurveControlPoints(layerKey, sliceIdx = state.slice) {
   const key = curveKey(layerKey, sliceIdx);
@@ -1613,6 +1832,17 @@ async function initializeChoroidEditing() {
     const saved = await SERVER.request(`/api/scans/${encodeURIComponent(manifest.filename)}/corrections`, 'GET');
     if (saved.choroid_baseline) edit.choroidBaseline = saved.choroid_baseline;
     edit.choroidMetrics = saved.choroid_metrics || manifest.choroid_metrics || null;
+    if (saved.oct_vessel_pngs) {
+      await Promise.all(Object.entries(saved.oct_vessel_pngs).map(async ([sliceText, dataUri]) => {
+        if (!dataUri) return;
+        const image = await loadImage(dataUri);
+        const slice = Number(sliceText);
+        edit.octVessels.set(slice, imageToAlphaMask(image, N, M));
+        edit.octVesselSlices.add(slice);
+        refreshOctVesselPreview(slice);
+      }));
+      edit.octVesselEdited = edit.octVesselSlices.size > 0;
+    }
   } catch (error) {
     edit.choroidMetrics = manifest.choroid_metrics || null;
   }
@@ -1751,14 +1981,34 @@ function drawCurveHandles(ctx, pane, layerKey) {
   const c = color(layerKey);
   for (let i = 0; i < pts.length; i++) {
     const [sx, sy] = pane.toScreen(pts[i][0] + 0.5, pts[i][1] + 0.5);
-    const active = edit.curveDrag && edit.curveDrag.index === i;
-    ctx.fillStyle = active ? '#ffffff' : c;
+    const active = edit.curveDrag && edit.curveDrag.entries?.some(
+      (entry) => entry.layerKey === layerKey && entry.index === i
+    );
+    const selected = selectedCurvePoint(layerKey, i);
+    ctx.fillStyle = active || selected ? '#ffffff' : c;
     ctx.strokeStyle = '#000000';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.arc(sx, sy, active ? 6 : 4.5, 0, 2 * Math.PI);
+    ctx.arc(sx, sy, active || selected ? 6 : 4.5, 0, 2 * Math.PI);
     ctx.fill();
     ctx.stroke();
+  }
+  if (edit.selectionRect) {
+    const { x0, y0, x1, y1 } = edit.selectionRect;
+    const left = Math.min(x0, x1);
+    const top = Math.min(y0, y1);
+    const right = Math.max(x0, x1);
+    const bottom = Math.max(y0, y1);
+    const [screenX0, screenY0] = pane.toScreen(left + 0.5, top + 0.5);
+    const [screenX1, screenY1] = pane.toScreen(right + 0.5, bottom + 0.5);
+    ctx.save();
+    ctx.fillStyle = 'rgba(22, 138, 136, 0.18)';
+    ctx.strokeStyle = '#35c3b9';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([5, 3]);
+    ctx.fillRect(screenX0, screenY0, screenX1 - screenX0, screenY1 - screenY0);
+    ctx.strokeRect(screenX0, screenY0, screenX1 - screenX0, screenY1 - screenY0);
+    ctx.restore();
   }
 }
 
@@ -1769,6 +2019,7 @@ function snapshotForUndo() {
     slice: state.slice,
     sloBinary: edit.sloBinary ? new Uint8Array(edit.sloBinary) : null,
     sloAvod: edit.sloAvod ? new Uint8Array(edit.sloAvod) : null,
+    octVessel: edit.octVessels.has(state.slice) ? new Uint8Array(edit.octVessels.get(state.slice)) : null,
     chorUpper: traces.CHORupper ? new Float32Array(traces.CHORupper.subarray(state.slice * N, (state.slice + 1) * N)) : null,
     chorLower: traces.CHORlower ? new Float32Array(traces.CHORlower.subarray(state.slice * N, (state.slice + 1) * N)) : null,
     curvePoints: JSON.parse(JSON.stringify(edit.curvePoints)),
@@ -1778,6 +2029,7 @@ function snapshotForUndo() {
       sloBinaryEdited: edit.sloBinaryEdited,
       sloAvodEdited: edit.sloAvodEdited,
       choroidSlices: [...edit.choroidSlices],
+      octVesselSlices: [...edit.octVesselSlices],
     },
   };
   edit.undo.push(snap);
@@ -1792,15 +2044,21 @@ function restoreSnapshot(snap) {
   oct.foveas[snap.slice] = snap.octFovea ? [...snap.octFovea] : null;
   if (snap.sloBinary) edit.sloBinary = new Uint8Array(snap.sloBinary);
   if (snap.sloAvod) edit.sloAvod = new Uint8Array(snap.sloAvod);
+  if (snap.octVessel) edit.octVessels.set(snap.slice, new Uint8Array(snap.octVessel));
+  else edit.octVessels.delete(snap.slice);
   if (traces.CHORupper && snap.chorUpper) traces.CHORupper.set(snap.chorUpper, snap.slice * N);
   if (traces.CHORlower && snap.chorLower) traces.CHORlower.set(snap.chorLower, snap.slice * N);
   edit.curvePoints = JSON.parse(JSON.stringify(snap.curvePoints || {}));
+  clearPointSelection();
   edit.sloFoveaEdited = snap.flags.sloFoveaEdited;
   edit.octFoveaEdited = snap.flags.octFoveaEdited;
   edit.sloBinaryEdited = snap.flags.sloBinaryEdited;
   edit.sloAvodEdited = snap.flags.sloAvodEdited;
   edit.choroidSlices = new Set(snap.flags.choroidSlices || []);
-  edit.dirty = edit.sloFoveaEdited || edit.octFoveaEdited || edit.sloBinaryEdited || edit.sloAvodEdited || edit.choroidSlices.size > 0;
+  edit.octVesselSlices = new Set(snap.flags.octVesselSlices || []);
+  edit.octVesselEdited = edit.octVesselSlices.size > 0;
+  edit.dirty = edit.sloFoveaEdited || edit.octFoveaEdited || edit.sloBinaryEdited || edit.sloAvodEdited || edit.choroidSlices.size > 0 || edit.octVesselEdited;
+  refreshOctVesselPreview(snap.slice);
   refreshSloMaskPreviews();
   redraw(1);
   updateEditUi();
@@ -1814,6 +2072,7 @@ function doUndo() {
     slice: state.slice,
     sloBinary: edit.sloBinary ? new Uint8Array(edit.sloBinary) : null,
     sloAvod: edit.sloAvod ? new Uint8Array(edit.sloAvod) : null,
+    octVessel: edit.octVessels.has(state.slice) ? new Uint8Array(edit.octVessels.get(state.slice)) : null,
     chorUpper: traces.CHORupper ? new Float32Array(traces.CHORupper.subarray(state.slice * N, (state.slice + 1) * N)) : null,
     chorLower: traces.CHORlower ? new Float32Array(traces.CHORlower.subarray(state.slice * N, (state.slice + 1) * N)) : null,
     curvePoints: JSON.parse(JSON.stringify(edit.curvePoints)),
@@ -1823,6 +2082,7 @@ function doUndo() {
       sloBinaryEdited: edit.sloBinaryEdited,
       sloAvodEdited: edit.sloAvodEdited,
       choroidSlices: [...edit.choroidSlices],
+      octVesselSlices: [...edit.octVesselSlices],
     },
   };
   edit.redo.push(current);
@@ -1840,6 +2100,7 @@ function doRedo() {
     slice: state.slice,
     sloBinary: edit.sloBinary ? new Uint8Array(edit.sloBinary) : null,
     sloAvod: edit.sloAvod ? new Uint8Array(edit.sloAvod) : null,
+    octVessel: edit.octVessels.has(state.slice) ? new Uint8Array(edit.octVessels.get(state.slice)) : null,
     chorUpper: traces.CHORupper ? new Float32Array(traces.CHORupper.subarray(state.slice * N, (state.slice + 1) * N)) : null,
     chorLower: traces.CHORlower ? new Float32Array(traces.CHORlower.subarray(state.slice * N, (state.slice + 1) * N)) : null,
     curvePoints: JSON.parse(JSON.stringify(edit.curvePoints)),
@@ -1849,6 +2110,7 @@ function doRedo() {
       sloBinaryEdited: edit.sloBinaryEdited,
       sloAvodEdited: edit.sloAvodEdited,
       choroidSlices: [...edit.choroidSlices],
+      octVesselSlices: [...edit.octVesselSlices],
     },
   });
   restoreSnapshot(next);
@@ -1889,12 +2151,18 @@ function setEditStatus(text, warn = false) {
 
 function setEditTarget(target) {
   edit.target = target;
+  clearPointSelection();
   if (target === 'slo_fovea' || target === 'oct_fovea') edit.tool = 'point';
   else if (target === 'slo_avod') edit.tool = 'artery';
   else if (target === 'slo_binary') edit.tool = 'paint';
-  else if (target === 'CHORupper' || target === 'CHORlower') {
+  else if (target === 'chor_vessels') {
+    edit.tool = 'paint';
+    prefs.visible.chor_vessels = true;
+  }
+  else if (target === 'choroid') {
     edit.tool = 'curve';
-    prefs.visible[target] = true;
+    prefs.visible.CHORupper = true;
+    prefs.visible.CHORlower = true;
     prefs.visible.choroid_fill = true;
   }
   if (target === 'slo_fovea') prefs.visible.slo_fovea = true;
@@ -2000,9 +2268,40 @@ function handleSloEditPointer(type, event, ix, iy) {
 
 function handleOctEditPointer(type, event, ix, iy, sx, sy) {
   if (!edit.active) return false;
-  if (!['oct_fovea', 'CHORupper', 'CHORlower'].includes(edit.target)) return false;
+  if (!['oct_fovea', 'chor_vessels', 'choroid'].includes(edit.target)) return false;
   const x = clamp(ix, 0, N - 1);
   const y = clamp(iy, 0, M - 1);
+
+  if (edit.target === 'chor_vessels') {
+    if (!vesselImages[state.slice] && oct.vessels && oct.vessels[state.slice]) {
+      setEditStatus('Loading choroid vessel mask…');
+      loadImage(oct.vessels[state.slice]).then((image) => {
+        vesselImages[state.slice] = image;
+        setEditStatus('Paint or erase choroid vessels');
+        redraw(1);
+      });
+      return true;
+    }
+    const buffer = ensureOctVesselBuffer(state.slice);
+    const value = edit.tool === 'erase' ? 0 : 255;
+    if (type === 'down') {
+      snapshotForUndo();
+      edit.lastPt = [x, y];
+      paintCircle(buffer, N, M, x, y, edit.brush, value);
+      edit.octVesselSlices.add(state.slice);
+      edit.octVesselEdited = true;
+      edit.dirty = true;
+      refreshOctVesselPreview();
+      updateEditUi();
+    } else if (type === 'move' && edit.lastPt) {
+      paintStroke(buffer, N, M, edit.lastPt, [x, y], edit.brush, value);
+      edit.lastPt = [x, y];
+      refreshOctVesselPreview();
+    } else if (type === 'up') {
+      edit.lastPt = null;
+    }
+    return true;
+  }
 
   if (edit.target === 'oct_fovea') {
     if (type === 'down') snapshotForUndo();
@@ -2015,17 +2314,75 @@ function handleOctEditPointer(type, event, ix, iy, sx, sy) {
     return true;
   }
 
-  const layerKey = edit.target;
-  const pts = getCurveControlPoints(layerKey, state.slice);
+  const layerKeys = ['CHORupper', 'CHORlower'];
+  const pointsByLayer = Object.fromEntries(
+    layerKeys.map((key) => [key, getCurveControlPoints(key, state.slice)])
+  );
+  const candidates = layerKeys.flatMap((layerKey) =>
+    pointsByLayer[layerKey].map((point, index) => ({
+      layerKey,
+      index,
+      point,
+      selected: selectedCurvePoint(layerKey, index),
+    }))
+  );
+  const nearestPoint = () => {
+    let best = null;
+    let bestDistance = 18;
+    for (const candidate of candidates) {
+      const [px, py] = octPane.toScreen(candidate.point[0] + 0.5, candidate.point[1] + 0.5);
+      const distance = Math.hypot(px - sx, py - sy);
+      if (distance < bestDistance) {
+        best = candidate;
+        bestDistance = distance;
+      }
+    }
+    return best;
+  };
+  if (type === 'down' && event.shiftKey) {
+    clearPointSelection();
+    edit.selectionRect = { x0: x, y0: y, x1: x, y1: y };
+    edit.curveDrag = null;
+    redraw(1);
+    return true;
+  }
+  if (type === 'move' && edit.selectionRect) {
+    edit.selectionRect.x1 = x;
+    edit.selectionRect.y1 = y;
+    redraw(1);
+    return true;
+  }
+  if (type === 'up' && edit.selectionRect) {
+    const rect = edit.selectionRect;
+    const left = Math.min(rect.x0, rect.x1);
+    const right = Math.max(rect.x0, rect.x1);
+    const top = Math.min(rect.y0, rect.y1);
+    const bottom = Math.max(rect.y0, rect.y1);
+    for (const candidate of candidates) {
+      const [px, py] = candidate.point;
+      if (px >= left && px <= right && py >= top && py <= bottom) {
+        edit.selectedPoints.add(curvePointKey(candidate.layerKey, candidate.index));
+      }
+    }
+    edit.selectionRect = null;
+    setEditStatus(`${edit.selectedPoints.size} choroid point${edit.selectedPoints.size === 1 ? '' : 's'} selected`);
+    redraw(1);
+    return true;
+  }
   if (type === 'dblclick') {
-    const onHandle = pts.some(([px, py]) => {
-      const [hx, hy] = octPane.toScreen(px + 0.5, py + 0.5);
-      return Math.hypot(hx - sx, hy - sy) < 9;
-    });
-    if (onHandle) return true;
+    if (nearestPoint() && Math.abs(sx - octPane.toScreen(nearestPoint().point[0] + 0.5, nearestPoint().point[1] + 0.5)[0]) < 10) return true;
+    const upperY = traceAt('CHORupper', Math.round(x), state.slice);
+    const lowerY = traceAt('CHORlower', Math.round(x), state.slice);
+    const layerKey = (
+      Number.isFinite(upperY) && (
+        !Number.isFinite(lowerY) || Math.abs(y - upperY) <= Math.abs(y - lowerY)
+      )
+    ) ? 'CHORupper' : 'CHORlower';
+    const pts = pointsByLayer[layerKey];
     snapshotForUndo();
     pts.push([Math.round(x), Math.round(y)]);
     pts.sort((a, b) => a[0] - b[0]);
+    clearPointSelection();
     applyCurveControlPoints(layerKey, state.slice);
     edit.dirty = true;
     setEditStatus(`Added ${layerKey} control point`);
@@ -2034,48 +2391,86 @@ function handleOctEditPointer(type, event, ix, iy, sx, sy) {
     return true;
   }
   if (type === 'contextmenu') {
-    if (pts.length <= 4) {
+    const best = nearestPoint();
+    const selected = best && best.selected
+      ? [...edit.selectedPoints]
+      : edit.selectedPoints.size
+        ? [...edit.selectedPoints]
+        : best
+          ? [curvePointKey(best.layerKey, best.index)]
+          : [];
+    if (!selected.length) return true;
+    const grouped = {};
+    for (const key of selected) {
+      const [layerKey, index] = key.split(':');
+      (grouped[layerKey] ||= []).push(Number(index));
+    }
+    if (Object.entries(grouped).some(([layerKey, indexes]) => pointsByLayer[layerKey].length - indexes.length < 4)) {
       setEditStatus('A boundary needs at least four control points', true);
       return true;
     }
-    let best = -1, bestDist = 14;
-    for (let i = 0; i < pts.length; i++) {
-      const [px, py] = octPane.toScreen(pts[i][0] + 0.5, pts[i][1] + 0.5);
-      const d = Math.hypot(px - sx, py - sy);
-      if (d < bestDist) { bestDist = d; best = i; }
-    }
-    if (best < 0) return false;
     snapshotForUndo();
-    pts.splice(best, 1);
-    applyCurveControlPoints(layerKey, state.slice);
+    for (const [layerKey, indexes] of Object.entries(grouped)) {
+      for (const index of indexes.sort((a, b) => b - a)) pointsByLayer[layerKey].splice(index, 1);
+    }
+    clearPointSelection();
+    for (const layerKey of Object.keys(grouped)) applyCurveControlPoints(layerKey, state.slice);
     edit.dirty = true;
-    setEditStatus(`Removed ${layerKey} control point`);
+    setEditStatus(`Removed ${selected.length} choroid control point${selected.length === 1 ? '' : 's'}`);
     updateEditUi();
     redraw(1);
     return true;
   }
   if (type === 'down') {
-    let best = -1, bestDist = 18;
-    for (let i = 0; i < pts.length; i++) {
-      const [px, py] = octPane.toScreen(pts[i][0] + 0.5, pts[i][1] + 0.5);
-      const d = Math.hypot(px - sx, py - sy);
-      if (d < bestDist) { bestDist = d; best = i; }
+    const best = nearestPoint();
+    if (!best) {
+      clearPointSelection();
+      redraw(1);
+      return true;
     }
-    if (best < 0) return true;
+    if (!best.selected) {
+      edit.selectedPoints.clear();
+      edit.selectedPoints.add(curvePointKey(best.layerKey, best.index));
+    }
     snapshotForUndo();
-    edit.curveDrag = { layerKey, index: best };
-    pts[best][1] = y;
-    applyCurveControlPoints(layerKey, state.slice);
+    const selected = [...edit.selectedPoints].map((key) => {
+      const [layerKey, indexText] = key.split(':');
+      const index = Number(indexText);
+      return { layerKey, index, point: pointsByLayer[layerKey][index] };
+    });
+    edit.curveDrag = {
+      entries: selected,
+      anchorX: x,
+      anchorY: y,
+      originals: selected.map((entry) => [...entry.point]),
+    };
     edit.dirty = true;
     updateEditUi();
     redraw(1);
   } else if (type === 'move' && edit.curveDrag) {
-    const idx = edit.curveDrag.index;
-    const minX = idx > 0 ? pts[idx - 1][0] + 2 : 0;
-    const maxX = idx < pts.length - 1 ? pts[idx + 1][0] - 2 : N - 1;
-    pts[idx][0] = clamp(Math.round(x), minX, maxX);
-    pts[idx][1] = y;
-    applyCurveControlPoints(layerKey, state.slice);
+    const drag = edit.curveDrag;
+    let dx = Math.round(x - drag.anchorX);
+    let dy = y - drag.anchorY;
+    for (let i = 0; i < drag.entries.length; i++) {
+      const { layerKey, index } = drag.entries[i];
+      const pts = pointsByLayer[layerKey];
+      const original = drag.originals[i];
+      const previousSelected = selectedCurvePoint(layerKey, index - 1);
+      const nextSelected = selectedCurvePoint(layerKey, index + 1);
+      const left = index > 0 && !previousSelected ? pts[index - 1][0] + 2 : -Infinity;
+      const right = index < pts.length - 1 && !nextSelected ? pts[index + 1][0] - 2 : Infinity;
+      dx = Math.max(dx, left - original[0]);
+      dx = Math.min(dx, right - original[0]);
+      dy = Math.max(dy, -original[1]);
+      dy = Math.min(dy, M - 1 - original[1]);
+    }
+    for (let i = 0; i < drag.entries.length; i++) {
+      const { layerKey, index } = drag.entries[i];
+      pointsByLayer[layerKey][index][0] = clamp(Math.round(drag.originals[i][0] + dx), 0, N - 1);
+      pointsByLayer[layerKey][index][1] = clamp(drag.originals[i][1] + dy, 0, M - 1);
+    }
+    applyCurveControlPoints('CHORupper', state.slice);
+    applyCurveControlPoints('CHORlower', state.slice);
     redraw(1);
   } else if (type === 'up') {
     edit.curveDrag = null;
@@ -2086,9 +2481,9 @@ function handleOctEditPointer(type, event, ix, iy, sx, sy) {
 
 function syncBinaryFromAvod() {
   if (!slo) return;
-  snapshotForUndo();
   const avod = ensureSloAvodBuffer();
   const bin = ensureSloBinaryBuffer();
+  snapshotForUndo();
   for (let i = 0; i < bin.length; i++) {
     bin[i] = (avod[i] === AVOD_VAL.artery || avod[i] === AVOD_VAL.vein) ? 255 : 0;
   }
@@ -2097,6 +2492,95 @@ function syncBinaryFromAvod() {
   refreshSloMaskPreviews();
   setEditStatus('Synced binary vessels from artery/vein mask');
   updateEditUi();
+}
+
+function deleteSelectedCurvePoints() {
+  if (!edit.active || edit.target !== 'choroid') return false;
+  if (!edit.selectedPoints.size) return true;
+  const grouped = {};
+  for (const key of edit.selectedPoints) {
+    const [layerKey, index] = key.split(':');
+    (grouped[layerKey] ||= []).push(Number(index));
+  }
+  if (Object.entries(grouped).some(([layerKey, indexes]) =>
+    getCurveControlPoints(layerKey, state.slice).length - indexes.length < 4
+  )) {
+    setEditStatus('A boundary needs at least four control points', true);
+    return true;
+  }
+  snapshotForUndo();
+  let removed = 0;
+  for (const [layerKey, indexes] of Object.entries(grouped)) {
+    const pts = getCurveControlPoints(layerKey, state.slice);
+    for (const index of indexes.sort((a, b) => b - a)) pts.splice(index, 1);
+    removed += indexes.length;
+    applyCurveControlPoints(layerKey, state.slice);
+  }
+  clearPointSelection();
+  edit.dirty = true;
+  setEditStatus(`Removed ${removed} choroid control point${removed === 1 ? '' : 's'}`);
+  updateEditUi();
+  redraw(1);
+  return true;
+}
+
+async function downloadCurrentMasks() {
+  const files = [];
+  const addPixels = async (name, width, height, channels, pixels) => {
+    files.push({ name, bytes: await encodePngBytes(width, height, channels, pixels) });
+  };
+
+  if (slo) {
+    if (edit.sloBinaryEdited || edit.sloBinary || maskImages.vessels) {
+      const binary = ensureSloBinaryBuffer();
+      await addPixels(
+        `${manifest.filename}_slo_binary_vessels.png`,
+        slo.width, slo.height, 1, grayPngPixels(binary),
+      );
+    }
+    if (edit.sloAvodEdited || edit.sloAvod || maskImages.artery || maskImages.vein || maskImages.disc) {
+      const avod = ensureSloAvodBuffer();
+      await addPixels(
+        `${manifest.filename}_slo_artery_vein_optic_disc.png`,
+        slo.width, slo.height, 3, avodRgbPixels(avod),
+      );
+    }
+    if (slo.fovea) {
+      await addPixels(
+        `${manifest.filename}_slo_fovea.png`,
+        slo.width, slo.height, 1, pointPngPixels(slo.fovea, slo.width, slo.height),
+      );
+    }
+  }
+
+  for (let slice = 0; slice < S; slice++) {
+    let buffer = edit.octVessels.get(slice);
+    if (!buffer && oct.vessels && oct.vessels[slice]) {
+      const image = vesselImages[slice] || await loadImage(oct.vessels[slice]);
+      buffer = imageToAlphaMask(image, N, M);
+    }
+    if (buffer && buffer.some((value) => value > 127)) {
+      await addPixels(
+        `${manifest.filename}_oct_choroid_vessels_bscan_${String(slice + 1).padStart(3, '0')}.png`,
+        N, M, 1, grayPngPixels(buffer),
+      );
+    }
+    if (oct.foveas[slice]) {
+      await addPixels(
+        `${manifest.filename}_oct_fovea_bscan_${String(slice + 1).padStart(3, '0')}.png`,
+        N, M, 1, pointPngPixels(oct.foveas[slice], N, M),
+      );
+    }
+  }
+
+  if (!files.length) {
+    setEditStatus('No masks are available to download', true);
+    return;
+  }
+  const url = URL.createObjectURL(zipStore(files));
+  const link = h('a', { href: url, download: `${manifest.filename}_masks.zip` });
+  link.click();
+  URL.revokeObjectURL(url);
 }
 
 async function saveAndRecompute() {
@@ -2116,6 +2600,13 @@ async function saveAndRecompute() {
   }
   if (edit.sloAvodEdited && edit.sloAvod && slo) {
     corr.slo_avod_png = grayArrayToPngDataUrl(edit.sloAvod, slo.width, slo.height);
+  }
+  if (edit.octVesselSlices.size) {
+    corr.oct_vessel_pngs = {};
+    for (const slice of edit.octVesselSlices) {
+      const buffer = edit.octVessels.get(slice);
+      if (buffer) corr.oct_vessel_pngs[String(slice)] = grayArrayToPngDataUrl(buffer, N, M);
+    }
   }
   if (edit.choroidSlices.size > 0) {
     if (edit.choroidBaseline) corr.choroid_baseline = edit.choroidBaseline;
@@ -2184,11 +2675,27 @@ function buildEditBar() {
   });
   ui.editBrushWrap.append(h('span', { class: 'muted', text: 'Size' }), ui.editBrushSlider, ui.editBrushOut);
 
-  ui.editUndo = h('button', { class: 'edit-btn', text: 'Undo', title: 'Undo (Ctrl+Z)', onclick: doUndo });
-  ui.editRedo = h('button', { class: 'edit-btn', text: 'Redo', title: 'Redo (Ctrl+Y)', onclick: doRedo });
+  ui.editUndo = h('button', {
+    class: 'icon edit-btn',
+    'data-tip': 'Undo (Ctrl+Z)',
+    'aria-label': 'Undo',
+    onclick: doUndo,
+  }, OctUI.icon('undo', 15));
+  ui.editRedo = h('button', {
+    class: 'icon edit-btn',
+    'data-tip': 'Redo (Ctrl+Y or Ctrl+Shift+Z)',
+    'aria-label': 'Redo',
+    onclick: doRedo,
+  }, OctUI.icon('redo', 15));
   ui.editSave = h('button', {
     class: 'edit-btn primary', text: 'Save & Recompute', onclick: saveAndRecompute,
   });
+  ui.editDownload = h('button', {
+    class: 'icon edit-btn',
+    'data-tip': 'Download current masks as a ZIP of named PNG files',
+    'aria-label': 'Download current masks',
+    onclick: downloadCurrentMasks,
+  }, OctUI.icon('download', 15));
   ui.editStatus = h('span', { class: 'edit-status', text: 'Alt+drag to pan · scroll to zoom' });
 
   ui.editBar = h('div', { class: 'edit-bar' },
@@ -2196,6 +2703,7 @@ function buildEditBar() {
     ui.editTools,
     ui.editBrushWrap,
     h('div', { class: 'edit-group' }, ui.editUndo, ui.editRedo),
+    ui.editDownload,
     ui.editSave,
     ui.editStatus);
   return ui.editBar;
@@ -2204,13 +2712,21 @@ function buildEditBar() {
 function updateEditUi() {
   if (!ui.editBar) return;
   const targets = availableEditTargets();
+  const targetButton = ([id, label]) => h('button', {
+    class: `edit-btn${edit.target === id ? ' active selected' : ''}`,
+    'aria-pressed': String(edit.target === id),
+    text: label,
+    onclick: () => setEditTarget(id),
+  });
+  const sloTargets = targets.filter(([id]) => id.startsWith('slo_'));
+  const bscanTargets = targets.filter(([id]) => !id.startsWith('slo_'));
   ui.editTargets.replaceChildren(
-    ...targets.map(([id, label]) => h('button', {
-      class: `edit-btn${edit.target === id ? ' active' : ''}`,
-      'aria-pressed': String(edit.target === id),
-      text: label,
-      onclick: () => setEditTarget(id),
-    })),
+    h('div', { class: 'edit-target-group' },
+      h('span', { class: 'edit-group-label', text: 'SLO' }),
+      sloTargets.map(targetButton)),
+    h('div', { class: 'edit-target-group' },
+      h('span', { class: 'edit-group-label', text: 'B-scan' }),
+      bscanTargets.map(targetButton)),
   );
 
   const toolButtons = [];
@@ -2228,7 +2744,7 @@ function updateEditUi() {
         onclick: () => { edit.tool = id; updateEditUi(); },
       }));
     }
-  } else if (edit.target === 'slo_binary') {
+  } else if (edit.target === 'slo_binary' || edit.target === 'chor_vessels') {
     showBrush = true;
     for (const [id, label] of [['paint', 'Paint'], ['erase', 'Erase']]) {
       toolButtons.push(h('button', {
@@ -2238,11 +2754,13 @@ function updateEditUi() {
         onclick: () => { edit.tool = id; updateEditUi(); },
       }));
     }
-    toolButtons.push(h('button', { class: 'edit-btn', text: 'Sync from AV', onclick: syncBinaryFromAvod }));
+    if (edit.target === 'slo_binary') {
+      toolButtons.push(h('button', { class: 'edit-btn', text: 'Sync from AV', onclick: syncBinaryFromAvod }));
+    }
   } else if (edit.target === 'slo_fovea' || edit.target === 'oct_fovea') {
     toolButtons.push(h('span', { class: 'muted', text: 'Click or drag on image to place fovea' }));
-  } else if (edit.target === 'CHORupper' || edit.target === 'CHORlower') {
-    toolButtons.push(h('span', { class: 'muted', text: 'Drag curve points on B-scan' }));
+  } else if (edit.target === 'choroid') {
+    toolButtons.push(h('span', { class: 'muted', text: 'Drag points · Shift+drag select · Delete remove' }));
   }
   ui.editTools.replaceChildren(...toolButtons);
   ui.editBrushWrap.style.display = showBrush ? '' : 'none';
@@ -2277,9 +2795,10 @@ function header() {
     })),
     h('span', { class: 'spacer' }),
     (SERVER && payload.oct) ? (ui.editToggle = h('button', {
-      class: 'edit-toggle', 'data-tip': 'Edit segmentations & recompute measurements',
-      'aria-pressed': 'false', text: 'Edit', onclick: () => toggleEditMode(),
-    })) : null,
+      class: 'icon edit-toggle', 'data-tip': 'Edit segmentations & recompute measurements',
+      'aria-label': 'Edit segmentations',
+      'aria-pressed': 'false', onclick: () => toggleEditMode(),
+    }, OctUI.icon('edit', 15))) : null,
     payload.oct ? (ui.railButton = h('button', {
       class: 'icon quiet', 'data-tip': 'Hide or show the settings panel (.)', 'aria-label': 'Settings panel',
       'aria-pressed': String(!prefs.railHidden), onclick: toggleRail,

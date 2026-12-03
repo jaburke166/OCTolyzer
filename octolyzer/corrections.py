@@ -28,6 +28,7 @@ CORRECTIONS_DIR = "corrections"
 MANIFEST_FILENAME = "corrections.json"
 SLO_BINARY_FILENAME = "slo_binary.png"
 SLO_AVOD_FILENAME = "slo_avod.png"
+OCT_VESSEL_DIRNAME = "choroid_vessels"
 BASELINE_FILENAME = "baseline_choroid.npz"
 BASELINE_METADATA_FILENAME = "baseline_choroid.json"
 SCHEMA_VERSION = 1
@@ -63,6 +64,10 @@ def baseline_choroid_path(scan_dir: str | Path) -> Path:
 
 def baseline_choroid_metadata_path(scan_dir: str | Path) -> Path:
     return corrections_dir(scan_dir) / BASELINE_METADATA_FILENAME
+
+
+def oct_vessels_directory(scan_dir: str | Path) -> Path:
+    return corrections_dir(scan_dir) / OCT_VESSEL_DIRNAME
 
 
 def ensure_choroid_baseline(
@@ -269,7 +274,14 @@ def has_any_corrections(scan_dir: str | Path) -> bool:
         return True
     if isinstance(data.get("choroid_boundaries"), dict) and len(data["choroid_boundaries"]) > 0:
         return True
-    return slo_binary_path(scan_dir).is_file() or slo_avod_path(scan_dir).is_file()
+    return (
+        slo_binary_path(scan_dir).is_file()
+        or slo_avod_path(scan_dir).is_file()
+        or (
+            oct_vessels_directory(scan_dir).is_dir()
+            and any(oct_vessels_directory(scan_dir).glob("*.png"))
+        )
+    )
 
 
 def has_pending_corrections(scan_dir: str | Path, fname: str | None = None) -> bool:
@@ -296,6 +308,10 @@ def pending_correction_kinds(scan_dir: str | Path) -> dict[str, bool]:
         "slo_avod": slo_avod_path(scan_dir).is_file(),
         "oct_fovea": _valid_point(data.get("oct_fovea")),
         "choroid_boundaries": isinstance(choroid, dict) and len(choroid) > 0,
+        "oct_vessels": bool(
+            oct_vessels_directory(scan_dir).is_dir()
+            and any(oct_vessels_directory(scan_dir).glob("*.png"))
+        ),
     }
 
 
@@ -382,11 +398,21 @@ def load_corrections(
         "choroid_boundaries": _sanitize_choroid_boundaries(data.get("choroid_boundaries")),
         "has_slo_binary": slo_binary_path(scan_dir).is_file(),
         "has_slo_avod": slo_avod_path(scan_dir).is_file(),
+        "oct_vessel_slices": [
+            int(path.stem)
+            for path in sorted(oct_vessels_directory(scan_dir).glob("*.png"))
+            if path.stem.isdigit()
+        ],
         "choroid_metrics": choroid_edit_metrics(scan_dir),
     }
     if include_masks:
         result["slo_binary_png"] = _encode_png_base64(slo_binary_path(scan_dir))
         result["slo_avod_png"] = _encode_png_base64(slo_avod_path(scan_dir))
+        result["oct_vessel_pngs"] = {
+            str(int(path.stem)): _encode_png_base64(path)
+            for path in sorted(oct_vessels_directory(scan_dir).glob("*.png"))
+            if path.stem.isdigit()
+        }
     if include_baseline:
         baseline = load_choroid_baseline(scan_dir)
         result["choroid_baseline"] = (
@@ -430,6 +456,9 @@ def save_corrections(scan_dir: str | Path, payload: dict[str, Any]) -> dict[str,
                 slo_binary_path(scan_dir).unlink()
             elif key == "slo_avod" and slo_avod_path(scan_dir).is_file():
                 slo_avod_path(scan_dir).unlink()
+            elif key == "oct_vessels" and oct_vessels_directory(scan_dir).is_dir():
+                for path in oct_vessels_directory(scan_dir).glob("*.png"):
+                    path.unlink()
 
     if "slo_fovea" in payload:
         val = payload["slo_fovea"]
@@ -485,6 +514,24 @@ def save_corrections(scan_dir: str | Path, payload: dict[str, Any]) -> dict[str,
         arr = _normalize_avod_array(payload["slo_avod_array"])
         Image.fromarray(arr, mode="L").save(slo_avod_path(scan_dir))
 
+    if "oct_vessel_pngs" in payload:
+        directory = oct_vessels_directory(scan_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        pngs = payload["oct_vessel_pngs"] or {}
+        if isinstance(pngs, dict):
+            for slice_key, data_uri in pngs.items():
+                try:
+                    slice_index = int(slice_key)
+                except (TypeError, ValueError):
+                    continue
+                target = directory / f"{slice_index:03d}.png"
+                if data_uri is None:
+                    if target.is_file():
+                        target.unlink()
+                elif isinstance(data_uri, str) and data_uri:
+                    arr = _normalize_binary_array(_decode_png_base64(data_uri))
+                    Image.fromarray(arr, mode="L").save(target)
+
     if payload.get("reviewer") is not None:
         current["reviewer"] = str(payload["reviewer"])
 
@@ -513,6 +560,18 @@ def load_slo_binary_mask(scan_dir: str | Path) -> np.ndarray:
     with Image.open(slo_binary_path(scan_dir)) as image:
         arr = np.array(image.convert("L"), dtype=np.float32)
     return (arr > 127).astype(np.float32)
+
+
+def load_oct_vessel_masks(scan_dir: str | Path) -> dict[int, np.ndarray]:
+    """Load per-slice corrected B-scan choroid vessel masks."""
+    masks = {}
+    for path in sorted(oct_vessels_directory(scan_dir).glob("*.png")):
+        if not path.stem.isdigit():
+            continue
+        with Image.open(path) as image:
+            arr = np.array(image.convert("L"), dtype=np.float32)
+        masks[int(path.stem)] = (arr > 127).astype(np.float32)
+    return masks
 
 
 def load_slo_avod_channels(scan_dir: str | Path) -> np.ndarray:

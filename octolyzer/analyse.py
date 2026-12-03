@@ -294,6 +294,8 @@ def _analyse_file(path,
     # This should only be checked for under certain conditions, i.e. if we're analysing SLO
     # or if we're analysing peripapillary scan
     new_slo_fovea_point = saved_corrections.get("slo_fovea") if has_interactive else None
+    corrected_oct_vessels = corrections.load_oct_vessel_masks(save_path) if has_interactive else {}
+    new_oct_vessel_flag = bool(corrected_oct_vessels)
     has_corr_slo_binary = has_interactive and bool(saved_corrections.get("has_slo_binary"))
     has_corr_slo_avod = has_interactive and bool(saved_corrections.get("has_slo_avod"))
     if slo_flag:
@@ -307,7 +309,7 @@ def _analyse_file(path,
         if os.path.exists(slo_fovea_nii_path) or new_slo_fovea_point is not None:
             new_slo_fovea_flag = True
     slo_recompute = new_avodmap_flag + new_binary_flag + new_slo_fovea_flag
-    oct_recompute = new_oct_fovea_flag or new_choroid_flag
+    oct_recompute = new_oct_fovea_flag or new_choroid_flag or new_oct_vessel_flag
 
 
     try:
@@ -637,7 +639,9 @@ def _analyse_file(path,
                         if np.all(~np.isfinite(np.asarray(l_row, dtype=float))):
                             l_row = np.asarray(predicted_trace[1])[:, 1]
                     rmask = corrections.traces_to_region_mask(u_row, l_row, (M, N))
-                    if saved_vessels is not None and s_idx < len(saved_vessels):
+                    if s_idx in corrected_oct_vessels:
+                        vmask = corrected_oct_vessels[s_idx].astype(np.float32)
+                    elif saved_vessels is not None and s_idx < len(saved_vessels):
                         vmask = saved_vessels[s_idx].astype(np.float32)
                     elif predicted_rvf is not None:
                         vmask = predicted_rvf[1].astype(np.float32)

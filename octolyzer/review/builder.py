@@ -15,7 +15,7 @@ import numpy as np
 
 from . import encode, flags as flag_module
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 10
 ASSETS = Path(__file__).resolve().parent / "assets"
 REVIEW_DIRECTORY = "review"
 HUB_FILENAME = "review.html"

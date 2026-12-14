@@ -8,6 +8,7 @@ import json
 import tempfile
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from unittest.mock import patch
@@ -208,6 +209,7 @@ class ReviewServerTests(unittest.TestCase):
                     self.assertEqual(status["output"], str(output_dir.resolve()))
                     self.assertTrue(status["hub"].endswith("/review.html"))
 
+
                 # Missing token must be rejected with 403
                 bad_req = urllib.request.Request(
                     f"{url}api/qc",
@@ -246,6 +248,22 @@ class ReviewServerTests(unittest.TestCase):
                 self.assertTrue(payload["ok"])
                 fake_main.recompute_scan.assert_called_once()
                 self.assertEqual(corrections.load_corrections(output_dir / "Scan_1")["slo_fovea"], [50.0, 60.0])
+                other_output = Path(tmp) / "other-output"
+                (other_output / "review").mkdir(parents=True)
+                (other_output / "review.html").write_text(
+                    "<!doctype html><html><head></head><body>other</body></html>",
+                    encoding="utf-8",
+                )
+                with urllib.request.urlopen(
+                    f"{url}api/activate?"
+                    + urllib.parse.urlencode({"hub": (other_output / "review.html").as_uri()})
+                ) as resp:
+                    switched = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(switched["ok"])
+                    self.assertEqual(switched["output"], str(other_output.resolve()))
+                with urllib.request.urlopen(f"{url}api/status") as resp:
+                    switched_status = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(switched_status["output"], str(other_output.resolve()))
             finally:
                 server.stop()
 

@@ -9,13 +9,14 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import re
 from pathlib import Path
 
 import numpy as np
 
 from . import encode, flags as flag_module
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 ASSETS = Path(__file__).resolve().parent / "assets"
 REVIEW_DIRECTORY = "review"
 HUB_FILENAME = "review.html"
@@ -293,9 +294,33 @@ def build_failed_stub(vol_path, output_directory, log=None) -> Path:
 
 
 def write_hub(output_directory) -> Path:
-    """Copy the review hub next to the collated results."""
+    """Write the review hub and embed the sibling review-file manifest."""
+    output = Path(output_directory)
+    entries = []
+    for review_file in sorted((output / REVIEW_DIRECTORY).glob("*.html")):
+        try:
+            head = review_file.read_bytes()[:MANIFEST_WINDOW].decode("utf-8", errors="replace")
+            match = re.search(
+                r'<script type="application/json" id="octolyzer-manifest">([\s\S]*?)</script>',
+                head,
+            )
+            if not match:
+                continue
+            manifest = json.loads(match.group(1))
+            if manifest.get("filename"):
+                entries.append(
+                    {
+                        "filename": review_file.stem,
+                        "url": f"{REVIEW_DIRECTORY}/{review_file.name}",
+                        "manifest": manifest,
+                    }
+                )
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+    hub_data = {"folder": output.name, "entries": entries}
     document = (_asset("hub.html")
                 .replace("/*__THEME_CSS__*/", _asset("theme.css"))
                 .replace("/*__HUB_CSS__*/", _asset("hub.css"))
+                .replace("/*__HUB_DATA__*/", _json(hub_data))
                 .replace("/*__HUB_JS__*/", _asset("icons.js") + "\n" + _asset("hub.js")))
-    return _write_atomic(Path(output_directory) / HUB_FILENAME, document)
+    return _write_atomic(output / HUB_FILENAME, document)

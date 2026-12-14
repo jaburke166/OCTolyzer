@@ -278,6 +278,18 @@ class BuilderTests(unittest.TestCase):
             self.assertEqual(hub.name, "review.html")
             self.assertNotIn("__HUB_JS__", hub_text)
             self.assertNotIn("__THEME_CSS__", hub_text)
+            hub_data_match = re.search(
+                r'<script type="application/json" id="octolyzer-hub-data">(.*?)</script>',
+                hub_text,
+                re.S,
+            )
+            self.assertIsNotNone(hub_data_match)
+            hub_data = json.loads(hub_data_match.group(1))
+            synthetic_entry = next(
+                entry for entry in hub_data["entries"]
+                if entry["manifest"]["filename"] == "Synthetic_1"
+            )
+            self.assertEqual(synthetic_entry["url"], "review/Synthetic_1.html")
             self.assertIn("Opening OCTolyzer Review & Edit automatically", hub_text)
             self.assertIn("http://127.0.0.1:18765/api/status", hub_text)
             # The hub must not mistake itself for a scan when it lists the folder.

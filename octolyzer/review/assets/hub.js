@@ -18,8 +18,10 @@ const SIDEBAR_KEY = 'octolyzer-review-list-hidden';
 const root = document.getElementById('hub');
 const SERVER = window.__OCTOLYZER_SERVER__ || null;
 const STANDALONE_FILE = !SERVER && window.location.protocol === 'file:';
+const HUB_DATA_ELEMENT = document.getElementById('octolyzer-hub-data');
+const EMBEDDED_HUB_DATA = HUB_DATA_ELEMENT ? JSON.parse(HUB_DATA_ELEMENT.textContent || '{}') : {};
 const BACKGROUND_REVIEW_STATUS = 'http://127.0.0.1:18765/api/status';
-const EXPECTED_REVIEW_SCHEMA = 10;
+const EXPECTED_REVIEW_SCHEMA = 11;
 
 const state = {
   entries: [], current: null, rows: new Map(), reviewer: '', directory: null, folder: '',
@@ -211,8 +213,20 @@ async function connectToBackgroundReviewServer() {
     const status = await response.json();
     const expectedHub = new URL(window.location.href);
     const servedHub = status.hub ? new URL(status.hub) : null;
-    if (!status.ok || Number(status.schema || 0) < EXPECTED_REVIEW_SCHEMA || !servedHub || servedHub.pathname !== expectedHub.pathname) {
-      throw new Error('No matching background ReviewServer');
+    if (!status.ok || Number(status.schema || 0) < EXPECTED_REVIEW_SCHEMA) {
+      throw new Error('Background ReviewServer needs an OCTolyzer update');
+    }
+    if (!servedHub || servedHub.pathname !== expectedHub.pathname) {
+      const activate = await fetch(
+        `${new URL(BACKGROUND_REVIEW_STATUS).origin}/api/activate?${new URLSearchParams({ hub: window.location.href })}`,
+        { cache: 'no-store', mode: 'cors' },
+      );
+      if (!activate.ok) throw new Error(`HTTP ${activate.status}`);
+      const switched = await activate.json();
+      if (!switched.ok || !switched.url) throw new Error(switched.error || 'ReviewServer could not switch output');
+      setStatus('Opening OCTolyzer Review & Edit…');
+      window.location.replace(switched.url);
+      return;
     }
     setStatus('Opening OCTolyzer Review & Edit…');
     window.location.replace(status.url);
@@ -402,6 +416,29 @@ async function loadFromServer() {
   } catch (error) {
     setStatus('Failed to connect to local OCTolyzer server', true);
   }
+  async function loadEmbeddedHubData() {
+    if (!STANDALONE_FILE || !EMBEDDED_HUB_DATA.entries?.length) return false;
+    const entries = EMBEDDED_HUB_DATA.entries.map((item) => ({
+      manifest: item.manifest,
+      url: item.url,
+      has_corrections: false,
+    }));
+    entries.sort((a, b) => a.manifest.filename.localeCompare(b.manifest.filename, undefined, { numeric: true }));
+    state.entries = entries;
+    state.directory = null;
+    state.folder = EMBEDDED_HUB_DATA.folder || 'Output';
+    state.rows = new Map();
+    mergeRows(store(`octolyzer-review-rows:${state.folder}`) || []);
+    ui.folder.textContent = state.folder;
+    ui.folder.title = state.folder;
+    const types = [...new Set(entries.map((entry) => entry.manifest.scan_type).filter(Boolean))].sort();
+    ui.type.replaceChildren(h('option', { value: '', text: 'All scan types' }), ...types.map((type) => h('option', { value: type, text: type })));
+    setStatus(`${entries.length} scans loaded · starting editor…`, false);
+    renderList();
+    const first = visibleEntries().find((entry) => !verdictOf(entry).grade) || visibleEntries()[0];
+    if (first) await select(first);
+    return true;
+  }
 }
 async function select(entry, { cacheBust = false } = {}) {
   state.current = entry;
@@ -410,6 +447,12 @@ async function select(entry, { cacheBust = false } = {}) {
     ui.welcome.style.display = 'none';
     ui.frame.style.display = '';
     ui.frame.src = cacheBust ? `${entry.url}?t=${Date.now()}` : entry.url;
+    return;
+  }
+  if (STANDALONE_FILE && entry.url) {
+    ui.welcome.style.display = 'none';
+    ui.frame.style.display = '';
+    ui.frame.src = entry.url + (cacheBust ? `?t=${Date.now()}` : '');
     return;
   }
   const file = await entry.getFile();
@@ -558,7 +601,9 @@ function build() {
   renderList();
   toggleSidebar(Boolean(store(SIDEBAR_KEY)));
   if (SERVER) loadFromServer();
-  else if (STANDALONE_FILE) setTimeout(connectToBackgroundReviewServer, 100);
+  else if (STANDALONE_FILE) {
+    loadEmbeddedHubData().then(() => setTimeout(connectToBackgroundReviewServer, 100));
+  }
 }
 build();
 // Entry point for loading files programmatically (used by tests).

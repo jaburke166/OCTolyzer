@@ -204,35 +204,37 @@ function exportCsv() {
 }
 async function connectToBackgroundReviewServer() {
   if (!STANDALONE_FILE) return;
-  try {
-    const response = await fetch(BACKGROUND_REVIEW_STATUS, {
-      cache: 'no-store',
-      mode: 'cors',
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const status = await response.json();
-    const expectedHub = new URL(window.location.href);
-    const servedHub = status.hub ? new URL(status.hub) : null;
-    if (!status.ok || Number(status.schema || 0) < EXPECTED_REVIEW_SCHEMA) {
-      throw new Error('Background ReviewServer needs an OCTolyzer update');
-    }
-    if (!servedHub || servedHub.pathname !== expectedHub.pathname) {
-      const activate = await fetch(
-        `${new URL(BACKGROUND_REVIEW_STATUS).origin}/api/activate?${new URLSearchParams({ hub: window.location.href })}`,
-        { cache: 'no-store', mode: 'cors' },
-      );
-      if (!activate.ok) throw new Error(`HTTP ${activate.status}`);
-      const switched = await activate.json();
-      if (!switched.ok || !switched.url) throw new Error(switched.error || 'ReviewServer could not switch output');
-      setStatus('Opening OCTolyzer Review & Edit…');
-      window.location.replace(switched.url);
+  const callback = `__octolyzerBootstrap_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+  const script = document.createElement('script');
+  let timer = null;
+  const cleanup = () => {
+    clearTimeout(timer);
+    script.remove();
+    delete window[callback];
+  };
+  window[callback] = (status) => {
+    cleanup();
+    if (!status.ok || Number(status.schema || 0) < EXPECTED_REVIEW_SCHEMA || !status.url) {
+      setStatus(status.error || 'Review server is outdated · restart OCTolyzer once to enable editing', true);
       return;
     }
     setStatus('Opening OCTolyzer Review & Edit…');
     window.location.replace(status.url);
-  } catch (error) {
+  };
+  script.onerror = () => {
+    cleanup();
     setStatus('Review server not running · start OCTolyzer once to enable automatic editing', true);
-  }
+  };
+  timer = setTimeout(() => {
+    cleanup();
+    setStatus('Review server did not respond · start OCTolyzer once to enable automatic editing', true);
+  }, 4000);
+  script.src = `http://127.0.0.1:18765/api/bootstrap.js?${new URLSearchParams({
+    hub: window.location.href,
+    callback,
+    cache: Date.now(),
+  })}`;
+  document.head.append(script);
 }
 function setStatus(text, warn = false) {
   ui.status.textContent = text;

@@ -104,7 +104,9 @@ class ReviewServer:
         if self.running:
             return self.url
 
-        builder.write_hub(self.output_dir)
+        hub_path = self.output_dir / builder.HUB_FILENAME
+        if not hub_path.is_file():
+            builder.write_hub(self.output_dir)
 
         server_ref = self
 
@@ -310,6 +312,43 @@ class ReviewServer:
                             "schema": builder.SCHEMA_VERSION,
                         },
                     )
+                    return
+
+                if path == "/api/bootstrap.js":
+                    query = urllib.parse.parse_qs(parsed.query)
+                    callback = (query.get("callback") or [""])[0]
+                    hub_values = query.get("hub")
+                    if not callback.replace("_", "").isalnum() or len(hub_values or []) != 1:
+                        self._send_bytes(400, b"", "text/javascript; charset=utf-8")
+                        return
+                    hub_url = hub_values[0]
+                    hub_parts = urllib.parse.urlsplit(hub_url)
+                    raw_path = ""
+                    if hub_parts.scheme.lower() == "file" and hub_parts.netloc in ("", "localhost"):
+                        raw_path = urllib.request.url2pathname(urllib.parse.unquote(hub_parts.path))
+                        if os.name == "nt" and raw_path.startswith("/") and len(raw_path) > 2 and raw_path[2] == ":":
+                            raw_path = raw_path[1:]
+                    hub_path = Path(raw_path).expanduser().resolve() if raw_path else None
+                    output_dir = hub_path.parent if hub_path is not None else None
+                    if (
+                        hub_path is None
+                        or hub_path.name != builder.HUB_FILENAME
+                        or not hub_path.is_file()
+                        or not (output_dir / builder.REVIEW_DIRECTORY).is_dir()
+                    ):
+                        payload = {"ok": False, "error": "Invalid OCTolyzer review.html path."}
+                    else:
+                        server_ref.output_dir = output_dir
+                        server_ref.analysis_dir = _read_analysis_directory(output_dir)
+                        builder.write_hub(output_dir)
+                        payload = {
+                            "ok": True,
+                            "output": str(output_dir),
+                            "url": server_ref.url,
+                            "schema": builder.SCHEMA_VERSION,
+                        }
+                    script = f"window[{json.dumps(callback)}]({json.dumps(payload)});".encode("utf-8")
+                    self._send_bytes(200, script, "text/javascript; charset=utf-8")
                     return
 
                 if path.startswith("/api/scans/") and path.endswith("/corrections"):

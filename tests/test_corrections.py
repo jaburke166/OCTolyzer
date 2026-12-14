@@ -209,6 +209,20 @@ class ReviewServerTests(unittest.TestCase):
                     self.assertEqual(status["output"], str(output_dir.resolve()))
                     self.assertTrue(status["hub"].endswith("/review.html"))
 
+                bootstrap_url = (
+                    f"{url}api/bootstrap.js?"
+                    + urllib.parse.urlencode(
+                        {
+                            "hub": (output_dir / "review.html").as_uri(),
+                            "callback": "__octolyzer_test",
+                        }
+                    )
+                )
+                with urllib.request.urlopen(bootstrap_url) as resp:
+                    script = resp.read().decode("utf-8")
+                    self.assertIn('window["__octolyzer_test"]', script)
+                    self.assertIn('"ok": true', script)
+
 
                 # Missing token must be rejected with 403
                 bad_req = urllib.request.Request(

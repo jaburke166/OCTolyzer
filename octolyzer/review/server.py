@@ -104,34 +104,6 @@ class ReviewServer:
         if self.running:
             return self.url
 
-        if self.analysis_dir is not None and self.analysis_dir.is_dir():
-            stale = False
-            review_dir = self.output_dir / builder.REVIEW_DIRECTORY
-            if review_dir.is_dir():
-                for html_file in review_dir.glob("*.html"):
-                    manifest = _read_manifest_from_html(html_file)
-                    if manifest is None or int(manifest.get("schema") or 0) < builder.SCHEMA_VERSION:
-                        stale = True
-                        break
-            if stale:
-                from octolyzer.review.__main__ import build_all
-
-                build_all(
-                    self.output_dir,
-                    self.analysis_dir,
-                    force=True,
-                    verbose=False,
-                )
-                # ``build_all`` skips scans without a completed workbook. A
-                # failed scan can still expose the raw volume and Heidelberg
-                # segmentations, so refresh its partial review stub separately.
-                for html_file in review_dir.glob("*.html"):
-                    manifest = _read_manifest_from_html(html_file)
-                    if manifest is not None and int(manifest.get("schema") or 0) >= builder.SCHEMA_VERSION:
-                        continue
-                    vol_path = self.analysis_dir / f"{html_file.stem}.vol"
-                    if vol_path.is_file():
-                        builder.build_failed_stub(vol_path, self.output_dir)
         builder.write_hub(self.output_dir)
 
         server_ref = self

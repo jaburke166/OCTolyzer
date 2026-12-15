@@ -344,7 +344,6 @@ class ReviewServer:
                         if server_ref.output_dir.resolve() != output_dir:
                             server_ref.output_dir = output_dir
                             server_ref.analysis_dir = _read_analysis_directory(output_dir)
-                            builder.write_hub(output_dir)
                         payload = {
                             "ok": True,
                             "output": str(output_dir),

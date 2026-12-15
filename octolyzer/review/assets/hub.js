@@ -21,7 +21,7 @@ const STANDALONE_FILE = !SERVER && window.location.protocol === 'file:';
 const HUB_DATA_ELEMENT = document.getElementById('octolyzer-hub-data');
 const EMBEDDED_HUB_DATA = HUB_DATA_ELEMENT ? JSON.parse(HUB_DATA_ELEMENT.textContent || '{}') : {};
 const BACKGROUND_REVIEW_STATUS = 'http://127.0.0.1:18765/api/status';
-const EXPECTED_REVIEW_SCHEMA = 11;
+const EXPECTED_REVIEW_SCHEMA = 12;
 
 const state = {
   entries: [], current: null, rows: new Map(), reviewer: '', directory: null, folder: '',
@@ -418,30 +418,32 @@ async function loadFromServer() {
   } catch (error) {
     setStatus('Failed to connect to local OCTolyzer server', true);
   }
-  async function loadEmbeddedHubData() {
-    if (!STANDALONE_FILE || !EMBEDDED_HUB_DATA.entries?.length) return false;
-    const entries = EMBEDDED_HUB_DATA.entries.map((item) => ({
-      manifest: item.manifest,
-      url: item.url,
-      has_corrections: false,
-    }));
-    entries.sort((a, b) => a.manifest.filename.localeCompare(b.manifest.filename, undefined, { numeric: true }));
-    state.entries = entries;
-    state.directory = null;
-    state.folder = EMBEDDED_HUB_DATA.folder || 'Output';
-    state.rows = new Map();
-    mergeRows(store(`octolyzer-review-rows:${state.folder}`) || []);
-    ui.folder.textContent = state.folder;
-    ui.folder.title = state.folder;
-    const types = [...new Set(entries.map((entry) => entry.manifest.scan_type).filter(Boolean))].sort();
-    ui.type.replaceChildren(h('option', { value: '', text: 'All scan types' }), ...types.map((type) => h('option', { value: type, text: type })));
-    setStatus(`${entries.length} scans loaded · starting editor…`, false);
-    renderList();
-    const first = visibleEntries().find((entry) => !verdictOf(entry).grade) || visibleEntries()[0];
-    if (first) await select(first);
-    return true;
-  }
 }
+
+async function loadEmbeddedHubData() {
+  if (!STANDALONE_FILE || !EMBEDDED_HUB_DATA.entries?.length) return false;
+  const entries = EMBEDDED_HUB_DATA.entries.map((item) => ({
+    manifest: item.manifest,
+    url: item.url,
+    has_corrections: false,
+  }));
+  entries.sort((a, b) => a.manifest.filename.localeCompare(b.manifest.filename, undefined, { numeric: true }));
+  state.entries = entries;
+  state.directory = null;
+  state.folder = EMBEDDED_HUB_DATA.folder || 'Output';
+  state.rows = new Map();
+  mergeRows(store(`octolyzer-review-rows:${state.folder}`) || []);
+  ui.folder.textContent = state.folder;
+  ui.folder.title = state.folder;
+  const types = [...new Set(entries.map((entry) => entry.manifest.scan_type).filter(Boolean))].sort();
+  ui.type.replaceChildren(h('option', { value: '', text: 'All scan types' }), ...types.map((type) => h('option', { value: type, text: type })));
+  setStatus(`${entries.length} scans loaded · starting editor…`, false);
+  renderList();
+  const first = visibleEntries().find((entry) => !verdictOf(entry).grade) || visibleEntries()[0];
+  if (first) await select(first);
+  return true;
+}
+
 async function select(entry, { cacheBust = false } = {}) {
   state.current = entry;
   renderList();

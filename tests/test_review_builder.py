@@ -290,6 +290,12 @@ class BuilderTests(unittest.TestCase):
                 if entry["manifest"]["filename"] == "Synthetic_1"
             )
             self.assertEqual(synthetic_entry["url"], "review/Synthetic_1.html")
+            hub_js = builder._asset("hub.js")
+            self.assertEqual(hub_js.count("async function loadEmbeddedHubData()"), 1)
+            self.assertIn(
+                "}\n\nasync function loadEmbeddedHubData()",
+                hub_js,
+            )
             self.assertIn("Opening OCTolyzer Review & Edit automatically", hub_text)
             self.assertIn("http://127.0.0.1:18765/api/status", hub_text)
             # The hub must not mistake itself for a scan when it lists the folder.

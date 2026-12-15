@@ -318,7 +318,10 @@ class ReviewServer:
                     query = urllib.parse.parse_qs(parsed.query)
                     callback = (query.get("callback") or [""])[0]
                     hub_values = query.get("hub")
-                    if not callback.replace("_", "").isalnum() or len(hub_values or []) != 1:
+                    if (
+                        re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", callback) is None
+                        or len(hub_values or []) != 1
+                    ):
                         self._send_bytes(400, b"", "text/javascript; charset=utf-8")
                         return
                     hub_url = hub_values[0]

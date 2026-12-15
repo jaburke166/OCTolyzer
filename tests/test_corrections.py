@@ -214,13 +214,13 @@ class ReviewServerTests(unittest.TestCase):
                     + urllib.parse.urlencode(
                         {
                             "hub": (output_dir / "review.html").as_uri(),
-                            "callback": "__octolyzer_test",
+                            "callback": "__octolyzerBootstrap_1234_abcd",
                         }
                     )
                 )
                 with urllib.request.urlopen(bootstrap_url) as resp:
                     script = resp.read().decode("utf-8")
-                    self.assertIn('window["__octolyzer_test"]', script)
+                    self.assertIn('window["__octolyzerBootstrap_1234_abcd"]', script)
                     self.assertIn('"ok": true', script)
 
 

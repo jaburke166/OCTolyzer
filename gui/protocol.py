@@ -120,6 +120,17 @@ def _review_daemon_record() -> Path:
     return cache / "review-daemon.json"
 
 
+def _saved_review_output() -> Path | None:
+    try:
+        payload = json.loads(_review_daemon_record().read_text(encoding="utf-8"))
+        output = Path(str(payload.get("output") or "")).expanduser().resolve()
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+    if (output / "review.html").is_file() and (output / "review").is_dir():
+        return output
+    return None
+
+
 def _status_url(port: int = DEFAULT_REVIEW_PORT) -> str:
     return f"http://127.0.0.1:{port}"
 
@@ -355,7 +366,8 @@ def run_protocol(uri: str) -> int:
     if existing:
         webbrowser.open(existing)
         return 0
-    server = ReviewServer(output_dir)
+
+    server = ReviewServer(output_dir, port=DEFAULT_REVIEW_PORT)
     url = server.start()
     record_path = _write_server_record(output_dir, url)
     webbrowser.open(url)
@@ -375,14 +387,133 @@ def run_protocol(uri: str) -> int:
     return 0
 
 
+def run_review_service() -> int:
+    """Run the persistent per-user ReviewServer supervisor."""
+    from octolyzer.review.server import ReviewServer
+
+    active_server: ReviewServer | None = None
+    active_output: Path | None = None
+    while True:
+        output = _saved_review_output()
+        if output is None:
+            if active_server is not None:
+                active_server.stop()
+                active_server = None
+                active_output = None
+            time.sleep(5.0)
+            continue
+        if active_server is None or active_output != output or not active_server.running:
+            if active_server is not None:
+                active_server.stop()
+            active_server = ReviewServer(output, port=DEFAULT_REVIEW_PORT)
+            try:
+                url = active_server.start()
+                active_output = output
+                _review_daemon_record().write_text(
+                    json.dumps({"pid": os.getpid(), "output": str(output), "url": url}),
+                    encoding="utf-8",
+                )
+            except (OSError, ValueError):
+                active_server = None
+                active_output = None
+                time.sleep(5.0)
+                continue
+        time.sleep(2.0)
+
+
+def register_review_service(
+    root: str | os.PathLike[str] | None = None,
+    *,
+    platform_name: str | None = None,
+) -> Path:
+    """Install an always-on per-user service that restores the latest review output."""
+    root_path = Path(root or repository_root()).expanduser().resolve()
+    python = _handler_python(root_path)
+    script = root_path / "gui" / "protocol.py"
+    platform = (platform_name or sys.platform).lower()
+
+    if platform.startswith("win") or platform == "nt":
+        command = f'"{python}" "{script}" --restore-review-service'
+        subprocess.run(
+            [
+                "schtasks", "/Create", "/TN", "OCTolyzer Review Service",
+                "/TR", command, "/SC", "ONLOGON", "/RL", "LIMITED", "/F",
+            ],
+            check=False,
+        )
+        subprocess.run(["schtasks", "/Run", "/TN", "OCTolyzer Review Service"], check=False)
+        return root_path / "OCTolyzer.bat"
+
+    if platform == "darwin":
+        label = "org.octolyzer.review-service"
+        agents = Path.home() / "Library" / "LaunchAgents"
+        agents.mkdir(parents=True, exist_ok=True)
+        plist_path = agents / f"{label}.plist"
+        log_dir = Path.home() / "Library" / "Logs" / "OCTolyzer"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "Label": label,
+            "ProgramArguments": [str(python), str(script), "--restore-review-service"],
+            "WorkingDirectory": str(root_path),
+            "RunAtLoad": True,
+            "KeepAlive": True,
+            "StandardOutPath": str(log_dir / "review-service.log"),
+            "StandardErrorPath": str(log_dir / "review-service.log"),
+            "EnvironmentVariables": {"PYTHONUNBUFFERED": "1"},
+        }
+        with plist_path.open("wb") as stream:
+            plistlib.dump(payload, stream)
+        uid = os.getuid()
+        subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(plist_path)], check=False)
+        subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], check=False)
+        subprocess.run(["launchctl", "kickstart", "-k", f"gui/{uid}/{label}"], check=False)
+        return plist_path
+
+    systemd_dir = Path.home() / ".config" / "systemd" / "user"
+    systemd_dir.mkdir(parents=True, exist_ok=True)
+    service_path = systemd_dir / "octolyzer-review.service"
+    service_path.write_text(
+        "[Unit]\n"
+        "Description=OCTolyzer Review Service\n"
+        "After=graphical-session.target\n\n"
+        "[Service]\n"
+        f"ExecStart={python} {script} --restore-review-service\n"
+        f"WorkingDirectory={root_path}\n"
+        "Restart=always\n"
+        "RestartSec=5\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n",
+        encoding="utf-8",
+    )
+    if shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+        subprocess.run(["systemctl", "--user", "enable", "--now", "octolyzer-review.service"], check=False)
+    return service_path
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Register or run the OCTolyzer review URL handler.")
     parser.add_argument("--register", action="store_true", help="Register the octolyzer:// handler.")
+    parser.add_argument(
+        "--register-review-service",
+        action="store_true",
+        help="Install the per-user always-on review service.",
+    )
+    parser.add_argument(
+        "--restore-review-service",
+        action="store_true",
+        help="Run the review service supervisor using the last saved output.",
+    )
     parser.add_argument("uri", nargs="?", help="octolyzer://open-review URL.")
     args = parser.parse_args(argv)
     if args.register:
         print(f"Registered OCTolyzer protocol handler: {register_protocol_handler()}")
         return 0
+    if args.register_review_service:
+        print(f"Registered OCTolyzer review service: {register_review_service()}")
+        return 0
+    if args.restore_review_service:
+        return run_review_service()
     if not args.uri:
         parser.error("Provide an octolyzer:// URL or use --register.")
     try:

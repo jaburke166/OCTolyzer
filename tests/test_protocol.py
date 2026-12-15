@@ -11,6 +11,7 @@ from gui.protocol import (
     output_directory_from_url,
     protocol_url,
     register_protocol_handler,
+    register_review_service,
     run_protocol,
 )
 from octolyzer.review.builder import SCHEMA_VERSION
@@ -69,6 +70,28 @@ class ProtocolHandlerTests(unittest.TestCase):
             self.assertIn("MimeType=x-scheme-handler/octolyzer;", text)
             run.assert_called_once()
 
+    def test_macos_review_service_uses_restore_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "OCTolyzer"
+            python = root / ".venv" / "bin" / "python"
+            python.parent.mkdir(parents=True)
+            python.touch()
+            with patch("gui.protocol.Path.home", return_value=Path(tmp)), patch(
+                "gui.protocol.subprocess.run"
+            ) as run, patch("gui.protocol.os.getuid", return_value=501):
+                plist_path = register_review_service(root, platform_name="darwin")
+
+            self.assertTrue(plist_path.is_file())
+            import plistlib
+
+            payload = plistlib.loads(plist_path.read_bytes())
+            self.assertTrue(payload["RunAtLoad"])
+            self.assertTrue(payload["KeepAlive"])
+            self.assertEqual(payload["ProgramArguments"][-1], "--restore-review-service")
+            self.assertEqual(payload["ProgramArguments"][0], str(python.resolve()))
+            self.assertTrue(run.called)
+
+
     def test_run_protocol_starts_server_and_opens_browser(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = self._make_output(Path(tmp))
@@ -79,7 +102,7 @@ class ProtocolHandlerTests(unittest.TestCase):
                 "gui.protocol.webbrowser.open"
             ) as open_browser:
                 self.assertEqual(run_protocol(protocol_url(output)), 0)
-            server_cls.assert_called_once_with(output.resolve())
+            server_cls.assert_called_once_with(output.resolve(), port=18765)
             open_browser.assert_called_once_with("http://127.0.0.1:41234/")
             fake_server.stop.assert_called_once_with()
 

@@ -48,7 +48,11 @@ from gui.issue_log import (
     summary_message,
 )
 from gui.launcher import ensure_os_launcher
-from gui.protocol import ensure_background_review_server, register_protocol_handler
+from gui.protocol import (
+    ensure_background_review_server,
+    register_protocol_handler,
+    register_review_service,
+)
 from gui.runner import ProcessRunner
 from gui.updater import check_and_apply_update, restart_current_process
 from octolyzer.config_loader import ConfigError, write_config
@@ -464,6 +468,7 @@ class MainWindow(QMainWindow):
         def launch() -> None:
             try:
                 ensure_background_review_server(output_path)
+                register_review_service()
             except (OSError, RuntimeError, ValueError):
                 pass
 
@@ -1275,6 +1280,7 @@ def main() -> int:
     try:
         ensure_os_launcher(runtime_root)
         register_protocol_handler(runtime_root)
+        register_review_service(runtime_root)
     except (OSError, subprocess.SubprocessError):
         pass
 

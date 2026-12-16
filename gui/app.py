@@ -595,26 +595,49 @@ class MainWindow(QMainWindow):
                 f"Loaded previous run without review files: {previous_run.output_directory}", 6000
             )
 
+    @staticmethod
+    def _has_scans(analysis_dir: Path, output_dir: Path) -> bool:
+        """True when the input folder contains at least one scan this run analysed."""
+        try:
+            names = [p.name for p in output_dir.iterdir() if p.is_dir() and p.name != "review"]
+            return any(
+                next(analysis_dir.rglob(f"{name}.vol"), None) is not None for name in names[:5]
+            ) if names else analysis_dir.is_dir()
+        except OSError:
+            return False
+
+    def _choose_input_directory(self, current: Path | None) -> Path | None:
+        """Ask for the folder holding the run's .vol files and persist the choice."""
+        selected = QFileDialog.getExistingDirectory(
+            self,
+            "Input scans not found. Choose the folder containing this run's .vol files",
+            str(current) if current is not None and current.parent.is_dir() else str(Path.home()),
+        )
+        if not selected:
+            return None
+        chosen = Path(selected).expanduser().resolve()
+        try:
+            base = (
+                self.loaded_run.config
+                if self.loaded_run is not None
+                else self.config_editor.get_config(check_analysis_directory=False)
+            )
+            restored = replace(base, analysis_directory=str(chosen))
+            self.config_editor.set_config(restored)
+            if self.loaded_run is not None:
+                self.loaded_run = replace(self.loaded_run, config=restored)
+        except Exception:
+            pass
+        return chosen
+
     def _rebuild_loaded_run_reviews(self, *, force: bool = False) -> None:
         if self.loaded_run is None or self.review_build_thread is not None:
             return
         analysis_directory = self.loaded_run.analysis_directory
         if analysis_directory is None or not analysis_directory.is_dir():
-            selected = QFileDialog.getExistingDirectory(
-                self,
-                "Choose the folder containing this run's .vol files",
-                str(analysis_directory or Path.home()),
-            )
-            if not selected:
+            analysis_directory = self._choose_input_directory(analysis_directory)
+            if analysis_directory is None:
                 return
-            analysis_directory = Path(selected).expanduser().resolve()
-            restored_config = replace(
-                self.loaded_run.config,
-                analysis_directory=str(analysis_directory),
-                output_directory=str(self.loaded_run.output_directory),
-            )
-            self.config_editor.set_config(restored_config)
-            self.loaded_run = replace(self.loaded_run, config=restored_config)
 
         self.activity_label.setText("Rebuilding review files…")
         self.statusBar().showMessage("Rebuilding review files…")
@@ -1434,6 +1457,8 @@ class MainWindow(QMainWindow):
         output_dir = hub.parent.resolve()
         analysis_dir_text = str(self.config_editor.values().get("analysis_directory", "")).strip()
         analysis_dir = Path(analysis_dir_text).expanduser() if analysis_dir_text else None
+        if analysis_dir is None or not self._has_scans(analysis_dir, output_dir):
+            analysis_dir = self._choose_input_directory(analysis_dir) or analysis_dir
         try:
             from octolyzer.review.server import ReviewServer
 
@@ -1444,6 +1469,8 @@ class MainWindow(QMainWindow):
             if self.review_server is None:
                 self.review_server = ReviewServer(output_dir, analysis_directory=analysis_dir)
                 self.review_server.start()
+            if analysis_dir is not None:
+                self.review_server.analysis_dir = analysis_dir
             url = self.review_server.url
             QDesktopServices.openUrl(QUrl(url))
             self.statusBar().showMessage(f"Opened Review & Edit studio at {url}", 4000)

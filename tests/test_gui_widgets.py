@@ -176,8 +176,11 @@ class GuiWidgetTests(unittest.TestCase):
             hub.write_text("<!doctype html>", encoding="utf-8")
             window._update_action_state()
             self.assertTrue(window.review_button.isEnabled())
-            with patch("gui.app.QDesktopServices.openUrl") as open_url:
+            with patch("gui.app.QDesktopServices.openUrl") as open_url, patch.object(
+                window, "_choose_input_directory", return_value=None
+            ) as choose:
                 window.open_review()
+            choose.assert_called_once()
             opened = open_url.call_args[0][0]
             self.assertTrue(opened.toString().startswith("http://127.0.0.1:"))
         window.close()

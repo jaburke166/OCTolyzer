@@ -321,7 +321,8 @@ class ReviewServer:
                             {
                                 "error": (
                                     f"Could not locate {scan}.vol in the input folder. "
-                                    "Check configuration_used.txt or pass --input."
+                                    "In OCTolyzer, press Review segmentations again and choose "
+                                    "the folder containing the .vol files."
                                 )
                             },
                         )
@@ -387,6 +388,11 @@ class ReviewServer:
             if candidate.is_file():
                 self.analysis_dir = analysis_dir
                 return candidate
+        # Fallback: the scans may sit in sub-folders of the input directory
+        if self.analysis_dir is not None and self.analysis_dir.is_dir():
+            for candidate in self.analysis_dir.rglob(f"{scan}.vol"):
+                if candidate.is_file():
+                    return candidate
         return None
 
     def stop(self) -> None:

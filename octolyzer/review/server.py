@@ -9,13 +9,11 @@ from __future__ import annotations
 
 import http.server
 import json
-import os
 import re
 import secrets
 import threading
 import traceback
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -104,9 +102,8 @@ class ReviewServer:
         if self.running:
             return self.url
 
-        hub_path = self.output_dir / builder.HUB_FILENAME
-        if not hub_path.is_file():
-            builder.write_hub(self.output_dir)
+        # Always refresh so the hub matches the installed assets and current scans.
+        builder.write_hub(self.output_dir)
 
         server_ref = self
 
@@ -121,7 +118,7 @@ class ReviewServer:
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
-                if urllib.parse.urlsplit(self.path).path in ("/api/status", "/api/activate"):
+                if urllib.parse.urlsplit(self.path).path == "/api/status":
                     self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 self.wfile.write(body)
@@ -250,109 +247,6 @@ class ReviewServer:
                     )
                     return
 
-                if path == "/api/activate":
-                    query = urllib.parse.parse_qs(parsed.query)
-                    hub_values = query.get("hub")
-                    if len(hub_values or []) != 1:
-                        self._send_json(400, {"error": "Expected one local review.html hub URL."})
-                        return
-                    hub_url = hub_values[0]
-                    hub_parts = urllib.parse.urlsplit(hub_url)
-                    if hub_parts.scheme.lower() != "file" or hub_parts.netloc not in ("", "localhost"):
-                        self._send_json(400, {"error": "The hub must be a local file:// URL."})
-                        return
-                    raw_path = urllib.request.url2pathname(urllib.parse.unquote(hub_parts.path))
-                    if os.name == "nt" and raw_path.startswith("/") and len(raw_path) > 2 and raw_path[2] == ":":
-                        raw_path = raw_path[1:]
-                    hub_path = Path(raw_path).expanduser().resolve()
-                    output_dir = hub_path.parent
-                    if hub_path.name != builder.HUB_FILENAME:
-                        self._send_json(400, {"error": "The selected file is not review.html."})
-                        return
-                    if not hub_path.is_file() or not (output_dir / builder.REVIEW_DIRECTORY).is_dir():
-                        self._send_json(400, {"error": "The selected folder is not an OCTolyzer review output."})
-                        return
-
-                    server_ref.output_dir = output_dir
-                    server_ref.analysis_dir = _read_analysis_directory(output_dir)
-                    if server_ref.analysis_dir is not None and server_ref.analysis_dir.is_dir():
-                        from octolyzer.review.__main__ import build_all
-
-                        stale = False
-                        review_dir = output_dir / builder.REVIEW_DIRECTORY
-                        if review_dir.is_dir():
-                            for scan_html in review_dir.glob("*.html"):
-                                manifest = _read_manifest_from_html(scan_html)
-                                if manifest is None or int(manifest.get("schema") or 0) < builder.SCHEMA_VERSION:
-                                    stale = True
-                                    break
-                        if stale:
-                            build_all(
-                                output_dir,
-                                server_ref.analysis_dir,
-                                force=True,
-                                verbose=False,
-                            )
-                            for scan_html in review_dir.glob("*.html"):
-                                manifest = _read_manifest_from_html(scan_html)
-                                if manifest is not None and int(manifest.get("schema") or 0) >= builder.SCHEMA_VERSION:
-                                    continue
-                                vol_path = server_ref.analysis_dir / f"{scan_html.stem}.vol"
-                                if vol_path.is_file():
-                                    builder.build_failed_stub(vol_path, output_dir)
-                    builder.write_hub(output_dir)
-                    self._send_json(
-                        200,
-                        {
-                            "ok": True,
-                            "output": str(output_dir),
-                            "folder": output_dir.name,
-                            "hub": hub_path.as_uri(),
-                            "url": server_ref.url,
-                            "schema": builder.SCHEMA_VERSION,
-                        },
-                    )
-                    return
-
-                if path == "/api/bootstrap.js":
-                    query = urllib.parse.parse_qs(parsed.query)
-                    callback = (query.get("callback") or [""])[0]
-                    hub_values = query.get("hub")
-                    if (
-                        re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", callback) is None
-                        or len(hub_values or []) != 1
-                    ):
-                        self._send_bytes(400, b"", "text/javascript; charset=utf-8")
-                        return
-                    hub_url = hub_values[0]
-                    hub_parts = urllib.parse.urlsplit(hub_url)
-                    raw_path = ""
-                    if hub_parts.scheme.lower() == "file" and hub_parts.netloc in ("", "localhost"):
-                        raw_path = urllib.request.url2pathname(urllib.parse.unquote(hub_parts.path))
-                        if os.name == "nt" and raw_path.startswith("/") and len(raw_path) > 2 and raw_path[2] == ":":
-                            raw_path = raw_path[1:]
-                    hub_path = Path(raw_path).expanduser().resolve() if raw_path else None
-                    output_dir = hub_path.parent if hub_path is not None else None
-                    if (
-                        hub_path is None
-                        or hub_path.name != builder.HUB_FILENAME
-                        or not hub_path.is_file()
-                        or not (output_dir / builder.REVIEW_DIRECTORY).is_dir()
-                    ):
-                        payload = {"ok": False, "error": "Invalid OCTolyzer review.html path."}
-                    else:
-                        if server_ref.output_dir.resolve() != output_dir:
-                            server_ref.output_dir = output_dir
-                            server_ref.analysis_dir = _read_analysis_directory(output_dir)
-                        payload = {
-                            "ok": True,
-                            "output": str(output_dir),
-                            "url": server_ref.url,
-                            "schema": builder.SCHEMA_VERSION,
-                        }
-                    script = f"window[{json.dumps(callback)}]({json.dumps(payload)});".encode("utf-8")
-                    self._send_bytes(200, script, "text/javascript; charset=utf-8")
-                    return
 
                 if path.startswith("/api/scans/") and path.endswith("/corrections"):
                     raw_scan = path[len("/api/scans/") : -len("/corrections")]

@@ -20,8 +20,6 @@ const SERVER = window.__OCTOLYZER_SERVER__ || null;
 const STANDALONE_FILE = !SERVER && window.location.protocol === 'file:';
 const HUB_DATA_ELEMENT = document.getElementById('octolyzer-hub-data');
 const EMBEDDED_HUB_DATA = HUB_DATA_ELEMENT ? JSON.parse(HUB_DATA_ELEMENT.textContent || '{}') : {};
-const BACKGROUND_REVIEW_STATUS = 'http://127.0.0.1:18765/api/status';
-const EXPECTED_REVIEW_SCHEMA = 12;
 
 const state = {
   entries: [], current: null, rows: new Map(), reviewer: '', directory: null, folder: '',
@@ -201,40 +199,6 @@ function exportCsv() {
   link.click();
   URL.revokeObjectURL(link.href);
   if (!state.directory) { state.dirty = false; setStatus('Exported'); }
-}
-async function connectToBackgroundReviewServer() {
-  if (!STANDALONE_FILE) return;
-  const callback = `__octolyzerBootstrap_${Date.now()}_${Math.random().toString(16).slice(2)}`;
-  const script = document.createElement('script');
-  let timer = null;
-  const cleanup = () => {
-    clearTimeout(timer);
-    script.remove();
-    delete window[callback];
-  };
-  window[callback] = (status) => {
-    cleanup();
-    if (!status.ok || Number(status.schema || 0) < EXPECTED_REVIEW_SCHEMA || !status.url) {
-      setStatus(status.error || 'Review server is outdated · restart OCTolyzer once to enable editing', true);
-      return;
-    }
-    setStatus('Opening OCTolyzer Review & Edit…');
-    window.location.replace(status.url);
-  };
-  script.onerror = () => {
-    cleanup();
-    setStatus('Review server not running · start OCTolyzer once to enable automatic editing', true);
-  };
-  timer = setTimeout(() => {
-    cleanup();
-    setStatus('Review server did not respond · start OCTolyzer once to enable automatic editing', true);
-  }, 4000);
-  script.src = `http://127.0.0.1:18765/api/bootstrap.js?${new URLSearchParams({
-    hub: window.location.href,
-    callback,
-    cache: Date.now(),
-  })}`;
-  document.head.append(script);
 }
 function setStatus(text, warn = false) {
   ui.status.textContent = text;
@@ -580,7 +544,7 @@ function build() {
   ui.frame.addEventListener('load', sendInit);
   ui.welcomeText = h('p', { text: 'Choose the OCTolyzer output folder (the one containing analysis_output.xlsx). Each scan opens with its segmentations as layers; verdicts are saved to qc_review.csv in that folder.' });
   ui.welcome = h('div', { class: 'welcome' }, h('h1', { text: 'Review segmentations' }), ui.welcomeText,
-    STANDALONE_FILE ? h('p', { text: 'Opening OCTolyzer Review & Edit automatically. No folder selection is required.' })
+    STANDALONE_FILE ? h('p', { text: 'Read-only review. To edit or recompute, open OCTolyzer and select Load previous run…' })
       : h('button', { text: 'Open folder', onclick: openFolder }),
     window.showDirectoryPicker ? null : h('p', { text: 'This browser cannot write to the folder directly. Verdicts are kept in the browser; use the download button to save them. Chrome and Edge save automatically.' }));
 
@@ -605,9 +569,7 @@ function build() {
   renderList();
   toggleSidebar(Boolean(store(SIDEBAR_KEY)));
   if (SERVER) loadFromServer();
-  else if (STANDALONE_FILE) {
-    loadEmbeddedHubData().then(() => setTimeout(connectToBackgroundReviewServer, 100));
-  }
+  else if (STANDALONE_FILE) loadEmbeddedHubData();
 }
 build();
 // Entry point for loading files programmatically (used by tests).

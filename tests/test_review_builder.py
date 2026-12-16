@@ -296,8 +296,9 @@ class BuilderTests(unittest.TestCase):
                 "}\n\nasync function loadEmbeddedHubData()",
                 hub_js,
             )
-            self.assertIn("Opening OCTolyzer Review & Edit automatically", hub_text)
-            self.assertIn("http://127.0.0.1:18765/api/status", hub_text)
+            self.assertIn("function setStatus(", hub_js)
+            self.assertIn("Read-only review. To edit or recompute", hub_text)
+            self.assertNotIn("api/bootstrap.js", hub_text)
             # The hub must not mistake itself for a scan when it lists the folder.
             self.assertIsNone(MANIFEST.search(hub_text))
             self.assertEqual(list(output.glob("**/*.tmp")), [])

@@ -6,8 +6,8 @@ import os
 import subprocess
 import sys
 import tempfile
-import threading
 import time
+from dataclasses import replace
 from enum import Enum
 from pathlib import Path
 
@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
+    QMenu,
     QProgressBar,
     QPushButton,
     QSplitter,
@@ -30,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui.config_editor import ConfigEditor, ModernComboBox
+from gui.previous_run import PreviousRun, inspect_previous_run
 from gui.environment import (
     EnvironmentCandidate,
     EnvironmentProbe,
@@ -48,11 +50,6 @@ from gui.issue_log import (
     summary_message,
 )
 from gui.launcher import ensure_os_launcher
-from gui.protocol import (
-    ensure_background_review_server,
-    register_protocol_handler,
-    register_review_service,
-)
 from gui.runner import ProcessRunner
 from gui.updater import check_and_apply_update, restart_current_process
 from octolyzer.config_loader import ConfigError, write_config
@@ -422,6 +419,32 @@ class DiscoveryWorker(QObject):
         self.finished.emit(discover_environments(self.workspace_roots))
 
 
+class ReviewBuildWorker(QObject):
+    """Rebuild review files for a loaded output without blocking the GUI."""
+
+    finished = Signal(object)
+
+    def __init__(self, output_directory: Path, analysis_directory: Path, force: bool):
+        super().__init__()
+        self.output_directory = output_directory
+        self.analysis_directory = analysis_directory
+        self.force = force
+
+    def run(self) -> None:
+        try:
+            from octolyzer.review.__main__ import build_all
+
+            result = build_all(
+                self.output_directory,
+                self.analysis_directory,
+                force=self.force,
+                verbose=False,
+            )
+            self.finished.emit((result, None))
+        except Exception as error:
+            self.finished.emit((None, error))
+
+
 class MainWindow(QMainWindow):
     """Single-window workflow for configuring and starting OCTolyzer."""
 
@@ -437,6 +460,9 @@ class MainWindow(QMainWindow):
         self.probe_thread: QThread | None = None
         self.probe_worker: ProbeWorker | None = None
         self.probing_executable: Path | None = None
+        self.review_build_thread: QThread | None = None
+        self.review_build_worker: ReviewBuildWorker | None = None
+        self.loaded_run: PreviousRun | None = None
         self._run_after_environment_check = False
         self.run_directory: tempfile.TemporaryDirectory[str] | None = None
         self.review_server = None
@@ -449,30 +475,187 @@ class MainWindow(QMainWindow):
         self.runner = ProcessRunner(self)
         self._build_ui()
         self._restore_settings()
-        self._start_background_review_for_last_output()
         self.issues_button.setEnabled(self._issues_file() is not None)
         QApplication.instance().aboutToQuit.connect(self._wait_for_workers)
         self.refresh_environments()
 
-    def _start_background_review_for_last_output(self) -> None:
-        output = self.settings.value("last_output_directory", "")
-        if not output:
-            return
-        output_path = Path(str(output)).expanduser()
-        if not (output_path / REVIEW_HUB_FILENAME).is_file():
-            return
-        QTimer.singleShot(0, lambda: self._ensure_background_review(output_path))
+    def _stored_recent_runs(self) -> list[str]:
+        value = self.settings.value("recent_output_directories", [])
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, (list, tuple)):
+            return [str(item) for item in value]
+        return []
 
-    @staticmethod
-    def _ensure_background_review(output_path: Path) -> None:
-        def launch() -> None:
-            try:
-                ensure_background_review_server(output_path)
-                register_review_service()
-            except (OSError, RuntimeError, ValueError):
-                pass
+    def _recent_runs(self) -> list[str]:
+        items = self._stored_recent_runs()
+        unique: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            path = Path(item).expanduser()
+            key = str(path)
+            if key in seen or not path.is_dir():
+                continue
+            seen.add(key)
+            unique.append(key)
+        return unique[:10]
 
-        threading.Thread(target=launch, name="octolyzer-review-daemon", daemon=True).start()
+    def _remember_recent_run(self, output_directory: Path) -> None:
+        selected = str(output_directory.expanduser().resolve())
+        recent = [item for item in self._recent_runs() if item != selected]
+        self.settings.setValue("recent_output_directories", [selected, *recent[:9]])
+        self.settings.setValue("last_output_directory", selected)
+        self._refresh_recent_runs_button()
+
+    def _refresh_recent_runs_button(self) -> None:
+        # Avoid stat calls here: network shares can stall startup.
+        recent = self._stored_recent_runs()[:10]
+        self.recent_runs_button.setEnabled(bool(recent))
+        self.recent_runs_button.setText(
+            "Recent runs" if not recent else f"Recent runs ({len(recent)})"
+        )
+
+    def _show_recent_runs_menu(self) -> None:
+        menu = QMenu(self)
+        for recent in self._recent_runs():
+            action = menu.addAction(recent)
+            action.triggered.connect(
+                lambda _checked=False, path=recent: self._load_previous_run_path(Path(path))
+            )
+        if menu.actions():
+            menu.exec(self.recent_runs_button.mapToGlobal(self.recent_runs_button.rect().bottomLeft()))
+
+    def load_previous_run(self) -> None:
+        start = self.settings.value("last_output_directory", "")
+        if not start:
+            start = str(Path(self.config_editor.values().get("output_directory", "")).expanduser())
+        selected = QFileDialog.getExistingDirectory(
+            self,
+            "Load previous OCTolyzer run",
+            start if Path(start).is_dir() else str(Path.home()),
+        )
+        if selected:
+            self._load_previous_run_path(Path(selected))
+
+    def _load_previous_run_path(self, output_directory: Path) -> None:
+        try:
+            previous_run = inspect_previous_run(output_directory)
+        except Exception as error:
+            QMessageBox.warning(self, "Not an OCTolyzer run", str(error))
+            return
+
+        restored_config = replace(
+            previous_run.config,
+            output_directory=str(previous_run.output_directory),
+        )
+        self.config_editor.set_config(restored_config)
+        self.loaded_run = replace(previous_run, config=restored_config)
+        self._output_directory_available = previous_run.output_directory.is_dir()
+        self._remember_recent_run(previous_run.output_directory)
+        self.issues_button.setEnabled(self._issues_file() is not None)
+        self._update_action_state()
+
+        warning_text = "\n".join(previous_run.warnings)
+        if warning_text:
+            QMessageBox.information(
+                self,
+                "Previous run loaded with notes",
+                warning_text,
+            )
+
+        if previous_run.needs_review_build:
+            answer = QMessageBox.question(
+                self,
+                "Review files need rebuilding",
+                (
+                    "This output does not have a complete current review set.\n\n"
+                    f"Results: {previous_run.scan_count}; review files: "
+                    f"{previous_run.review_count}; stale: {previous_run.stale_review_count}.\n\n"
+                    "Rebuild review files now? (OCT analysis will not be rerun.)"
+                ),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                self._rebuild_loaded_run_reviews(force=previous_run.stale_review_count > 0)
+                return
+        self._finish_loading_previous_run(previous_run)
+
+    def _finish_loading_previous_run(self, previous_run: PreviousRun) -> None:
+        self.loaded_run = previous_run
+        self._output_directory_available = True
+        self.issues_button.setEnabled(self._issues_file() is not None)
+        self._update_action_state()
+        if (previous_run.output_directory / REVIEW_HUB_FILENAME).is_file():
+            self.statusBar().showMessage(
+                f"Loaded previous run: {previous_run.output_directory}", 6000
+            )
+            self.activity_label.setText("Previous run loaded. Review segmentations are ready to open.")
+        else:
+            self.statusBar().showMessage(
+                f"Loaded previous run without review files: {previous_run.output_directory}", 6000
+            )
+
+    def _rebuild_loaded_run_reviews(self, *, force: bool = False) -> None:
+        if self.loaded_run is None or self.review_build_thread is not None:
+            return
+        analysis_directory = self.loaded_run.analysis_directory
+        if analysis_directory is None or not analysis_directory.is_dir():
+            selected = QFileDialog.getExistingDirectory(
+                self,
+                "Choose the folder containing this run's .vol files",
+                str(analysis_directory or Path.home()),
+            )
+            if not selected:
+                return
+            analysis_directory = Path(selected).expanduser().resolve()
+            restored_config = replace(
+                self.loaded_run.config,
+                analysis_directory=str(analysis_directory),
+                output_directory=str(self.loaded_run.output_directory),
+            )
+            self.config_editor.set_config(restored_config)
+            self.loaded_run = replace(self.loaded_run, config=restored_config)
+
+        self.activity_label.setText("Rebuilding review files…")
+        self.statusBar().showMessage("Rebuilding review files…")
+        thread = QThread(self)
+        self.review_build_thread = thread
+        worker = ReviewBuildWorker(
+            self.loaded_run.output_directory,
+            analysis_directory,
+            force,
+        )
+        self.review_build_worker = worker
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._review_build_finished)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(self._review_build_thread_finished)
+        thread.finished.connect(thread.deleteLater)
+        thread.start()
+        self._update_action_state()
+
+    def _review_build_finished(self, result: tuple[object, Exception | None]) -> None:
+        build_result, error = result
+        if error is not None:
+            QMessageBox.critical(self, "Unable to rebuild review files", str(error))
+            self.activity_label.setText("Review rebuild failed. See the error message.")
+            return
+        if self.loaded_run is None:
+            return
+        built, skipped, failed = build_result
+        refreshed = inspect_previous_run(self.loaded_run.output_directory)
+        self._finish_loading_previous_run(refreshed)
+        self.statusBar().showMessage(
+            f"Review rebuild complete: {built} built, {skipped} existing, {failed} failed",
+            8000,
+        )
+
+    def _review_build_thread_finished(self) -> None:
+        self.review_build_thread = None
+        self.review_build_worker = None
+        self._update_action_state()
 
     def _build_ui(self) -> None:
         self.setWindowTitle("OCTolyzer")
@@ -613,6 +796,14 @@ class MainWindow(QMainWindow):
         self.stop_button.setObjectName("dangerButton")
         self.open_output_button = QPushButton("Open output folder")
         self.review_button = QPushButton("Review segmentations")
+        self.load_run_button = QPushButton("Load previous run…")
+        self.recent_runs_button = QPushButton("Recent runs")
+        self.load_run_button.setToolTip(
+            "Restore a previous OCTolyzer output folder and its saved configuration."
+        )
+        self.recent_runs_button.setToolTip("Open a recently loaded output folder.")
+        for button in (self.load_run_button, self.recent_runs_button):
+            button.setObjectName("secondaryButton")
         self.review_button.setToolTip("Open the interactive segmentation review in your web browser.")
         self.stop_button.setEnabled(False)
         self.open_output_button.setEnabled(False)
@@ -625,6 +816,8 @@ class MainWindow(QMainWindow):
         self.activity_label.setObjectName("mutedLabel")
         self.activity_label.setWordWrap(True)
         action_layout.addWidget(self.activity_label, stretch=1)
+        action_layout.addWidget(self.load_run_button)
+        action_layout.addWidget(self.recent_runs_button)
         action_layout.addWidget(self.review_button)
         action_layout.addWidget(self.open_output_button)
         action_layout.addWidget(self.stop_button)
@@ -664,6 +857,8 @@ class MainWindow(QMainWindow):
         self.stop_button.clicked.connect(self.stop_analysis)
         self.open_output_button.clicked.connect(self.open_output_folder)
         self.review_button.clicked.connect(self.open_review)
+        self.load_run_button.clicked.connect(self.load_previous_run)
+        self.recent_runs_button.clicked.connect(self._show_recent_runs_menu)
         self.clear_log_button.clicked.connect(self.log_view.clear)
         self.copy_log_button.clicked.connect(self.log_view.copy)
         self.export_log_button.clicked.connect(self.export_log)
@@ -684,6 +879,8 @@ class MainWindow(QMainWindow):
             (self.stop_button, "Stop OCTolyzer analysis"),
             (self.open_output_button, "Open the output folder"),
             (self.review_button, "Review segmentations in a web browser"),
+            (self.load_run_button, "Load a previous OCTolyzer run"),
+            (self.recent_runs_button, "Open a recent OCTolyzer output folder"),
             (self.clear_log_button, "Clear the processing log"),
             (self.copy_log_button, "Copy the processing log"),
             (self.export_log_button, "Export the processing log"),
@@ -703,6 +900,7 @@ class MainWindow(QMainWindow):
         except ConfigError:
             self._config_valid = False
         self._update_environment_details()
+        self._refresh_recent_runs_button()
 
     def _set_ui_state(self, state: UiState, message: str | None = None) -> None:
         self.ui_state = state
@@ -745,7 +943,8 @@ class MainWindow(QMainWindow):
 
     def _update_action_state(self) -> None:
         candidate = self._selected_candidate()
-        busy = self.ui_state in {UiState.DISCOVERING, UiState.CHECKING, UiState.RUNNING, UiState.STOPPING}
+        rebuilding = self.review_build_thread is not None
+        busy = rebuilding or self.ui_state in {UiState.DISCOVERING, UiState.CHECKING, UiState.RUNNING, UiState.STOPPING}
         running = self.ui_state in {UiState.RUNNING, UiState.STOPPING}
         self.environment_combo.setEnabled(not busy and bool(self.candidates))
         self.browse_button.setEnabled(not busy)
@@ -764,8 +963,10 @@ class MainWindow(QMainWindow):
             and self._config_valid
         )
         self.stop_button.setEnabled(self.ui_state in {UiState.RUNNING, UiState.STOPPING})
-        self.open_output_button.setEnabled(self._output_directory_available and not running)
-        self.review_button.setEnabled(self._review_hub_path() is not None and not running)
+        self.load_run_button.setEnabled(not busy)
+        self.recent_runs_button.setEnabled(not busy and bool(self._recent_runs()))
+        self.open_output_button.setEnabled(self._active_output_directory() is not None and not busy)
+        self.review_button.setEnabled(self._review_hub_path() is not None and not busy)
 
     def export_log(self) -> None:
         destination, _ = QFileDialog.getSaveFileName(
@@ -806,11 +1007,20 @@ class MainWindow(QMainWindow):
         self.log_view.append_output(text)
 
     def _issues_file(self) -> Path | None:
+        output_directory = self._active_output_directory()
+        if output_directory is None:
+            return None
+        path = output_directory / ISSUES_FILENAME
+        return path if path.is_file() else None
+
+    def _active_output_directory(self) -> Path | None:
+        if self.loaded_run is not None:
+            return self.loaded_run.output_directory
         output_directory = str(self.config_editor.values().get("output_directory", "")).strip()
         if not output_directory:
             return None
-        path = Path(output_directory).expanduser() / ISSUES_FILENAME
-        return path if path.is_file() else None
+        path = Path(output_directory).expanduser()
+        return path if path.is_dir() else None
 
     def _current_run_issues(self) -> dict:
         """Issue counts written by the analysis that just finished (not an older run)."""
@@ -1062,6 +1272,11 @@ class MainWindow(QMainWindow):
             self._set_ui_state(UiState.SELECTED, "Check this environment before running.")
 
     def _configuration_validity_changed(self, valid: bool, message: str) -> None:
+        if self.loaded_run is not None:
+            configured_output = str(self.config_editor.values().get("output_directory", "")).strip()
+            if configured_output and Path(configured_output).expanduser().resolve() != self.loaded_run.output_directory:
+                self.loaded_run = None
+                self._output_directory_available = False
         self._config_valid = valid
         if message:
             self.statusBar().showMessage(message, 5000)
@@ -1120,6 +1335,7 @@ class MainWindow(QMainWindow):
             self._set_ui_state(UiState.FAILED, str(error))
             return
 
+        self.loaded_run = None
         self.settings.setValue("environment_executable", str(candidate.executable))
         self.settings.setValue("last_output_directory", config.output_directory)
         self.log_view.clear()
@@ -1144,6 +1360,11 @@ class MainWindow(QMainWindow):
             self.run_directory.cleanup()
             self.run_directory = None
         self._output_directory_available = bool(output_directory and Path(str(output_directory)).is_dir())
+        if self._output_directory_available and not was_stopped and exit_code == 0:
+            try:
+                self.loaded_run = inspect_previous_run(Path(str(output_directory)))
+            except Exception:
+                self.loaded_run = None
         self.log_view.flush()
         counts = self._current_run_issues()
         issues_text = summary_message(counts)
@@ -1156,9 +1377,6 @@ class MainWindow(QMainWindow):
             self._set_ui_state(UiState.COMPLETED, "Analysis stopped by the user.")
         elif exit_code == 0:
             self._set_ui_state(UiState.COMPLETED, "Analysis completed successfully.")
-            output_path = Path(str(output_directory)).expanduser()
-            if (output_path / REVIEW_HUB_FILENAME).is_file():
-                self._ensure_background_review(output_path)
             if issues_text:
                 activity = f"Analysis completed. {issues_text}"
                 if flagged:
@@ -1190,22 +1408,22 @@ class MainWindow(QMainWindow):
 
     def _wait_for_workers(self) -> None:
         self._stop_review_server()
-        for thread in (self.discovery_thread, self.probe_thread):
+        for thread in (self.discovery_thread, self.probe_thread, self.review_build_thread):
             if thread is not None and thread.isRunning():
                 thread.quit()
                 thread.wait()
 
     def open_output_folder(self) -> None:
-        output_directory = str(self.config_editor.values().get("output_directory", ""))
-        if output_directory:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(output_directory))
+        output_directory = self._active_output_directory()
+        if output_directory is not None:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(output_directory)))
             self.statusBar().showMessage(f"Opened {output_directory}", 3000)
 
     def _review_hub_path(self) -> Path | None:
-        output_directory = str(self.config_editor.values().get("output_directory", "")).strip()
-        if not output_directory:
+        output_directory = self._active_output_directory()
+        if output_directory is None:
             return None
-        hub = Path(output_directory).expanduser() / REVIEW_HUB_FILENAME
+        hub = output_directory / REVIEW_HUB_FILENAME
         return hub if hub.is_file() else None
 
     def open_review(self) -> None:
@@ -1279,8 +1497,6 @@ def main() -> int:
 
     try:
         ensure_os_launcher(runtime_root)
-        register_protocol_handler(runtime_root)
-        register_review_service(runtime_root)
     except (OSError, subprocess.SubprocessError):
         pass
 

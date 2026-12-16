@@ -287,13 +287,18 @@ We have recently updated the SLO feature measurement pipeline which is a signifi
 
 Segmentations should be checked by eye before the measurements are used. OCTolyzer always writes one self-contained HTML file per `.vol` file into `output_directory/review/`, and a review page, `output_directory/review.html`. Nothing needs to be installed and no internet connection is used: the files open in any current web browser.
 
-Open `review.html` (or select **Review segmentations** in the desktop GUI), choose the output folder, and step through the scans:
+Open `review.html` for a read-only overview, or use the GUI for a complete
+review/editing session.
 
-If OCTolyzer has been closed, open the original output folder's `review.html`.
-OCTolyzer keeps a detached localhost Review & Edit server for the latest output,
-so the page detects it and opens the editable hub automatically. No folder
-selection or external-application prompt is required. Directly opened review
-files remain read-only if OCTolyzer's background review server is not running.
+To reopen and edit an older analysis, launch the GUI and select **Load previous
+run…**, then choose the output folder. OCTolyzer restores the saved run
+configuration from `configuration_used.txt`, enables output/review actions,
+and offers to rebuild missing or stale review files without rerunning the
+analysis. Recently loaded outputs are available from **Recent runs**.
+
+Directly opened `review.html` files deliberately remain **read-only**. Their
+scan list and masks are self-contained for viewing/QC, but Edit and Save &
+Recompute are available only after the run has been loaded through the GUI.
 
 - Every segmentation is a separate layer which can be switched on/off and recoloured: each retinal layer boundary, the choroid boundaries and vessels, the fovea, the measured region of interest, and on the SLO the binary vessels, arteries, veins, optic disc, fovea and acquisition location. Hold the spacebar to hide all overlays momentarily.
 - Brightness, contrast, gamma, overlay opacity and line width are adjustable, with zoom (Ctrl + scroll), pan (drag) and an optional 1:1 micron aspect ratio.

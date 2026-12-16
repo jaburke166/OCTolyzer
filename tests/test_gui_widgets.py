@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -295,6 +296,61 @@ class GuiWidgetTests(unittest.TestCase):
 
         check_environment.assert_called_once_with()
         self.assertTrue(window._run_after_environment_check)
+        window.close()
+        self.application.processEvents()
+
+    def test_load_previous_run_restores_config_and_enables_review(self):
+        from octolyzer.config_loader import parse_config
+        from octolyzer.review.builder import SCHEMA_VERSION, write_hub
+
+        window = MainWindow(Path.cwd())
+        loop = QEventLoop()
+        if window.discovery_thread is not None:
+            window.discovery_thread.finished.connect(loop.quit)
+            loop.exec()
+        self.application.processEvents()
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            input_directory = root / "input"
+            output_directory = root / "output"
+            scan_directory = output_directory / "scan_a"
+            input_directory.mkdir()
+            scan_directory.mkdir(parents=True)
+            (input_directory / "scan_a.vol").touch()
+            (scan_directory / "scan_a_output.xlsx").write_bytes(b"xlsx")
+            (output_directory / "analysis_output.xlsx").write_bytes(b"xlsx")
+            values = parse_config(Path("config.txt"))
+            values["analysis_directory"] = str(input_directory)
+            values["output_directory"] = str(output_directory)
+            (output_directory / "configuration_used.txt").write_text(
+                "".join(f"{key}: {value}\n" for key, value in values.items()),
+                encoding="utf-8",
+            )
+            review_directory = output_directory / "review"
+            review_directory.mkdir()
+            (review_directory / "scan_a.html").write_text(
+                '<script type="application/json" id="octolyzer-manifest">'
+                + json.dumps({"schema": SCHEMA_VERSION, "filename": "scan_a"})
+                + "</script>",
+                encoding="utf-8",
+            )
+            write_hub(output_directory)
+
+            window._load_previous_run_path(output_directory)
+
+            self.assertEqual(
+                Path(str(window.config_editor.values()["output_directory"])),
+                output_directory.resolve(),
+            )
+            self.assertEqual(
+                Path(str(window.config_editor.values()["analysis_directory"])).resolve(),
+                input_directory.resolve(),
+            )
+            self.assertTrue(window.review_button.isEnabled())
+            self.assertTrue(window.open_output_button.isEnabled())
+            self.assertEqual(window.loaded_run.output_directory, output_directory.resolve())
+
         window.close()
         self.application.processEvents()
 
